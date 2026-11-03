@@ -1,0 +1,26 @@
+# TrActor desktop app settings.
+# Every value is optional: anything left out uses the default documented in
+# tractor/config.py. Unknown keys are rejected so typos don't go unnoticed.
+
+[ranging]
+# Per-board range bias in meters, measured once on the bench at a known distance.
+# antenna_delay_m = { MA = 0.0, A1 = 0.0, A2 = 0.0, A3 = 0.0 }
+# Height difference between anchor antennas and the belt-worn wearable (m).
+height_offset_m = 0.0
+
+[calibration]
+min_samples_per_direction = 10
+max_rms_residual_m = 0.05
+max_pair_residual_m = 0.10
+winding = "ccw"   # MA -> A1 -> A2 -> A3 counter-clockwise seen from above
+
+[ekf]
+range_sigma_m = 0.10
+accel_sigma_mps2 = 1.5
+superframe_period_s = 0.1
+
+[adaptation]
+enable_noise_learning = true
+enable_nlos_gate = true
+enable_motion_adaptation = true
+gate_mode = "inflate"

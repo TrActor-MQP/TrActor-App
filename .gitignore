@@ -3,3 +3,11 @@ venv/
 .venv/
 env/
 ENV/
+
+docs/
+
+# Python caches
+__pycache__/
+*.pyc
+.pytest_cache/
+*.egg-info/

@@ -1,0 +1,249 @@
+# Author: Delia Jasper
+# Updated: 2026-11-03
+
+"""All tunable numbers for the TrActor desktop app, in one place.
+
+Each section is a dataclass with documented defaults, so the app works with no
+config file at all. To override values, put them in a TOML file with the same
+section and field names (see ``config.toml`` in the repo root) and load it with
+``load_config(path)``.
+
+Anchor *positions* are not here: they are measured at every startup by the
+anchor calibration and saved separately (``anchors.toml``, see
+``calibration/calibrate.py``).
+"""
+
+from __future__ import annotations
+
+import tomllib
+from dataclasses import dataclass, field, fields, is_dataclass
+from pathlib import Path
+from typing import Any, Optional
+
+
+@dataclass
+class RangingConfig:
+    """Settings for turning raw DW3000 times into distances (twr.py)."""
+
+    # Per-node fixed range bias in meters, keyed by node name ("MA", "A1",
+    # "W1", ...). Every board's antenna and RF path add a small constant delay
+    # that makes ranges read long. The pair bias for a range between nodes i
+    # and j is antenna_delay_m[i] + antenna_delay_m[j], which is subtracted from
+    # the measured distance. The survey cannot measure these (6 pair distances
+    # can't pin down positions AND 4 delays), so each board is measured once on
+    # the bench at a known distance. Missing nodes default to 0.0.
+    antenna_delay_m: dict[str, float] = field(default_factory=dict)
+
+    # Height difference between the anchors' antennas and the wearable on the
+    # actor's belt, in meters. UWB measures straight-line (3D) distance; if the
+    # anchors sit higher than the belt, every range reads longer than the
+    # floor distance. 0.0 = same height (current plan). Example: 1.0 m of
+    # height difference at 3 m range adds ~16 cm, so set this if stands are tall.
+    height_offset_m: float = 0.0
+
+
+@dataclass
+class CalibrationConfig:
+    """Settings for the anchor self-calibration (calibration/)."""
+
+    # Minimum samples that must survive outlier removal in EACH direction of a
+    # pair. TRA-CB-05 plans N = 20 exchanges per initiator, i.e. 20 per
+    # direction, so 10 allows half of them to be lost.
+    min_samples_per_direction: int = 10
+
+    # Outlier cut: drop samples more than this many robust standard deviations
+    # (MAD x 1.4826) away from the median of their pair.
+    outlier_k: float = 3.0
+
+    # Floor on the robust standard deviation used for the outlier cut, in
+    # meters. Stops a very tight cluster from rejecting perfectly good samples
+    # that are only a few millimeters off.
+    outlier_sigma_floor_m: float = 0.02
+
+    # If the two directions of a pair (a->b vs b->a) disagree by more than this
+    # many meters, warn that the pair probably had a blocked line of sight.
+    direction_gap_warn_m: float = 0.15
+
+    # Tolerance for the triangle check (d_ab <= d_ac + d_cb + tolerance), in
+    # meters. Noise can break the inequality by a few cm on a flat triangle.
+    triangle_tolerance_m: float = 0.05
+
+    # "Not in a line" check: the second-largest over the largest spread of the
+    # anchor cloud (classical-MDS eigenvalue ratio). A 15 x 12 m rectangle gives
+    # ~0.64, four anchors in a line give ~0. Below this the layout is rejected.
+    min_flatness_ratio: float = 0.05
+
+    # Validation thresholds on how well the solved layout reproduces the six
+    # measured distances. 5 cm RMS is half the 10 cm tracking target (SR 1.8.3).
+    # Starting values; tune them with scripts/run_sim_calibration.py.
+    max_rms_residual_m: float = 0.05
+    max_pair_residual_m: float = 0.10
+
+    # How the anchors are placed around the stage, used to resolve the mirror
+    # ambiguity (distances alone can't tell a layout from its mirror image).
+    # "ccw": walking MA -> A1 -> A2 -> A3 goes counter-clockwise seen from above.
+    # "cw": clockwise.
+    winding: str = "ccw"
+
+
+@dataclass
+class EKFConfig:
+    """Settings for the extended Kalman filter (tracking/ekf.py)."""
+
+    # Starting standard deviation of each range measurement, in meters. The
+    # adaptive noise learning moves each anchor's value from here.
+    range_sigma_m: float = 0.10
+
+    # Random-acceleration strength of the constant-velocity motion model, in
+    # m/s^2. Roughly "how hard can an actor speed up or turn". Walking actors
+    # rarely exceed ~1-2 m/s^2. The motion-adaptation rule scales this.
+    accel_sigma_mps2: float = 1.5
+
+    # Uncertainty given to a brand-new track's position and velocity.
+    init_pos_sigma_m: float = 0.5
+    init_vel_sigma_mps: float = 1.0
+
+    # TDMA superframe length in seconds (100 ms -> 10 Hz, TRA-CB-05).
+    superframe_period_s: float = 0.1
+
+    # A new track needs at least this many anchors in one frame to get a
+    # position fix (3 is the minimum for a unique 2D fix).
+    min_anchors_to_start: int = 3
+
+    # If no update arrives for this long, the old state is stale: restart the
+    # track from a fresh fix instead of predicting across the gap.
+    max_gap_s: float = 1.0
+
+    # Restart the track if the NIS (surprise score) stays above
+    # reset_nis_ratio x (number of anchors) for this many frames in a row.
+    reset_after_bad_frames: int = 10
+    reset_nis_ratio: float = 25.0
+
+    # NLOS check when a track starts (or restarts) with 4+ anchors heard.
+    # Each anchor is left out in turn and a position is solved from the rest.
+    # If the left-out anchor reads longer than that position predicts by more
+    # than this (m), it's treated as blocked: the track starts from the fix
+    # without it and that anchor starts out distrusted. Measured over 3000
+    # random positions with 3 cm noise: at 0.12 m a clean anchor is wrongly
+    # dropped on 0.6 % of starts (harmless: it rejoins after the warm-up), and
+    # a 0.2 m blockage is caught 80 % of the time (0.15 m: 0 % and 73 %).
+    # Blockages under ~0.1 m mostly go unnoticed. Without this check, a track
+    # that started while A2 was blocked locked onto a position ~0.3-1 m wrong
+    # (tests/test_tracking_nlos.py).
+    start_nlos_threshold_m: float = 0.12
+
+    # The NLOS check only drops an anchor when it's a clear winner: the
+    # runner-up left-out subset must disagree this many times more (+1 cm)
+    # than the best. Near the middle of a 4-corner layout two answers can
+    # fit almost equally well, and guessing there was wrong too often.
+    # Measured over 2000 random positions (3 cm noise), with ratio 2.0:
+    #   blockage   right anchor dropped   wrong anchor dropped   nothing dropped
+    #   0.2 m      49 %                   2.5 %                  49 %
+    #   0.3 m      67 %                   2.0 %                  31 %
+    #   0.6 m      87 %                   0.9 %                  12 %
+    #   none       -                      0.2 %                  99.8 %
+    start_nlos_ambiguity_ratio: float = 2.0
+
+    # Warm-up after a (re)start, in frames (10 = 1 s at 10 Hz). Right after a
+    # start the position uncertainty is still large, which makes the noise
+    # learning think every anchor is quieter than it is, so it un-learns the
+    # blocked anchor within ~0.5 s and the wrong-position lock-in comes back.
+    # During warm-up: the anchor dropped by the NLOS check stays out, and the
+    # noise learning and motion adaptation pause.
+    start_warmup_frames: int = 10
+
+
+@dataclass
+class AdaptationConfig:
+    """Settings for the adaptive rules (tracking/adaptation.py)."""
+
+    # --- Per-anchor noise learning ---------------------------------------
+    enable_noise_learning: bool = True
+    # Forgetting factors: how much of the old noise estimate to keep each frame.
+    # A factor b "remembers" roughly the last 1/(1-b) frames. Two factors are
+    # used because distrusting and re-trusting should not be equally slow:
+    #   up   (noise rising):  0.95 -> ~20 frames (~2 s) to learn an anchor
+    #                         became unreliable, so one spike can't do it.
+    #   down (noise falling): 0.80 -> ~5 frames (~0.5 s) to trust it again once
+    #                         the path clears. With one shared 0.97, a cleared
+    #                         anchor stayed distrusted for ~15 s, and a blockage
+    #                         moving between anchors gave 45 cm errors in
+    #                         simulation (scripts/run_sim_tracking.py,
+    #                         "rotating blockage"); with 0.95 / 0.80 it's ~7 cm.
+    noise_forgetting_up: float = 0.95
+    noise_forgetting_down: float = 0.80
+    # Bounds on each anchor's learned range standard deviation, in meters.
+    # The floor stops the filter becoming overconfident; the ceiling stops one
+    # anchor being ignored forever.
+    noise_sigma_min_m: float = 0.03
+    noise_sigma_max_m: float = 1.0
+
+    # --- Blocked-signal (NLOS) gate ---------------------------------------
+    enable_nlos_gate: bool = True
+    # Chi-square threshold for one range (1 degree of freedom). 6.63 is the
+    # 99 % point: a healthy reading exceeds it only 1 time in 100.
+    gate_chi2: float = 6.63
+    # "inflate": keep the reading but trust it less (safe default).
+    # "drop": skip it this frame.
+    gate_mode: str = "inflate"
+
+    # --- Motion adaptation -------------------------------------------------
+    enable_motion_adaptation: bool = True
+    # Number of recent frames averaged to decide whether the motion model fits.
+    # Short (0.5 s), so the filter loosens up quickly when an actor sets off.
+    motion_window: int = 5
+    # Limits on how far the process noise may be scaled down / up. The floor
+    # is 1.0 (only ever RAISE Q): letting Q shrink while an actor stood still
+    # made the filter slow to follow them when they started walking again
+    # (stop-and-go 95th percentile went from 9 cm to 15 cm in simulation).
+    motion_scale_min: float = 1.0
+    motion_scale_max: float = 10.0
+
+
+@dataclass
+class TractorConfig:
+    """The whole app configuration: one section per subsystem."""
+
+    ranging: RangingConfig = field(default_factory=RangingConfig)
+    calibration: CalibrationConfig = field(default_factory=CalibrationConfig)
+    ekf: EKFConfig = field(default_factory=EKFConfig)
+    adaptation: AdaptationConfig = field(default_factory=AdaptationConfig)
+
+
+def _fill(section: Any, values: dict[str, Any], where: str) -> None:
+    """Copy TOML values onto a config dataclass, rejecting unknown keys.
+
+    Rejecting typos ("range_sigma" instead of "range_sigma_m") matters: a
+    silently ignored setting is very hard to notice on a rehearsal day.
+    """
+    known = {f.name: f for f in fields(section)}
+    for key, value in values.items():
+        if key not in known:
+            raise ValueError(f"Unknown config key '{where}.{key}'")
+        current = getattr(section, key)
+        if is_dataclass(current):
+            _fill(current, value, f"{where}.{key}")
+        else:
+            setattr(section, key, value)
+
+
+def load_config(path: Optional[str | Path] = None) -> TractorConfig:
+    """Load the app configuration.
+
+    Args:
+        path: TOML file to read. If None or the file doesn't exist, every
+            setting keeps its default.
+
+    Returns:
+        A TractorConfig with defaults overridden by the file's values.
+    """
+    config = TractorConfig()
+    if path is None or not Path(path).exists():
+        return config
+    with open(path, "rb") as f:
+        data = tomllib.load(f)
+    for section_name, values in data.items():
+        if not hasattr(config, section_name):
+            raise ValueError(f"Unknown config section '[{section_name}]'")
+        _fill(getattr(config, section_name), values, section_name)
+    return config

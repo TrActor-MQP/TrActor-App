@@ -1,0 +1,31 @@
+# TrActor desktop app - Python project settings.
+# Install for development (from the repo root, inside .venv):
+#     .venv/bin/python -m pip install -e ".[dev]"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tractor"
+version = "0.1.0"
+description = "TrActor desktop app: UWB anchor calibration and adaptive-EKF actor tracking"
+requires-python = ">=3.12"
+dependencies = [
+    "numpy>=1.26",
+    "scipy>=1.11",
+    "filterpy>=1.4",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[tool.setuptools.packages.find]
+include = ["tractor*"]
+
+# Run tests with:  PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 .venv/bin/python -m pytest
+# (the variable stops pytest loading ROS plugins that leak in through PYTHONPATH).
+[tool.pytest.ini_options]
+# Lets tests and scripts import `tractor` without installing the package.
+pythonpath = ["."]
+testpaths = ["tests"]
