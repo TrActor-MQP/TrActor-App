@@ -11,6 +11,23 @@ section and field names (see ``config.toml`` in the repo root) and load it with
 Anchor *positions* are not here: they are measured at every startup by the
 anchor calibration and saved separately (``anchors.toml``, see
 ``calibration/calibrate.py``).
+
+Sections and which code reads them:
+    [ranging]      RangingConfig      -> twr.py via calibration/clean.py and tracking/tracker.py
+    [calibration]  CalibrationConfig  -> calibration/clean.py, solve.py, calibrate.py
+    [ekf]          EKFConfig          -> tracking/ekf.py, tracking/tracker.py
+    [adaptation]   AdaptationConfig   -> tracking/adaptation.py
+
+The values most likely to need changing for the REAL setup (marked
+``HARDWARE CHECK`` below): ``antenna_delay_m``, ``height_offset_m``,
+``winding``, ``range_sigma_m`` and ``superframe_period_s``. The rest were
+tuned on the simulator and are a reasonable starting point.
+
+Example usage::
+
+    config = load_config("config.toml")
+    result = calibrate(samples, config)
+    tracker = Tracker(result.layout, config)
 """
 
 from __future__ import annotations
@@ -32,6 +49,20 @@ class RangingConfig:
     # the measured distance. The survey cannot measure these (6 pair distances
     # can't pin down positions AND 4 delays), so each board is measured once on
     # the bench at a known distance. Missing nodes default to 0.0.
+    #
+    # Wearables are keyed "W<short address>" (e.g. "W1"); see
+    # tracking/tracker.py::wearable_node_name for why that is temporary.
+    #
+    # HARDWARE CHECK (how to measure): put two boards a known distance apart
+    # (e.g. 3.000 m, tape-measured antenna to antenna, clear line of sight),
+    # collect a few hundred ranges, and take (mean measured - true). That is
+    # the PAIR bias. With three boards measured pairwise (AB, AC, BC) you can
+    # solve for each board's own value: d_A = (AB + AC - BC) / 2, etc.
+    # HARDWARE CHECK (double correction): the DW3000 also has its own antenna
+    # delay registers (dwt_settxantennadelay / dwt_setrxantennadelay). If the
+    # firmware already sets those to calibrated values, the raw times are
+    # already corrected and these numbers should only hold what is LEFT OVER.
+    # Measure with the firmware you will actually run on show day.
     antenna_delay_m: dict[str, float] = field(default_factory=dict)
 
     # Height difference between the anchors' antennas and the wearable on the
@@ -39,6 +70,15 @@ class RangingConfig:
     # anchors sit higher than the belt, every range reads longer than the
     # floor distance. 0.0 = same height (current plan). Example: 1.0 m of
     # height difference at 3 m range adds ~16 cm, so set this if stands are tall.
+    #
+    # Only used in TRACKING (wearable <-> anchor). The calibration survey is
+    # anchor <-> anchor and assumes all anchors are at the SAME height.
+    # One number for all anchors: all anchor antennas are assumed to be at
+    # the same height as each other.
+    # HARDWARE CHECK: measure floor-to-antenna height on each anchor stand
+    # and on a wearable worn on an actor's belt; set this to the difference.
+    # If the anchors are at different heights from EACH OTHER, the survey
+    # distances will be 3D too and the solved layout will be slightly too big.
     height_offset_m: float = 0.0
 
 
@@ -49,10 +89,12 @@ class CalibrationConfig:
     # Minimum samples that must survive outlier removal in EACH direction of a
     # pair. TRA-CB-05 plans N = 20 exchanges per initiator, i.e. 20 per
     # direction, so 10 allows half of them to be lost.
+    # HARDWARE CHECK: if the firmware's survey uses a different N, scale this.
     min_samples_per_direction: int = 10
 
     # Outlier cut: drop samples more than this many robust standard deviations
-    # (MAD x 1.4826) away from the median of their pair.
+    # (MAD x 1.4826) away from the median of their pair. Applied separately to
+    # each direction (a->b and b->a). 3.0 keeps ~99.7 % of normal noise.
     outlier_k: float = 3.0
 
     # Floor on the robust standard deviation used for the outlier cut, in
@@ -83,6 +125,13 @@ class CalibrationConfig:
     # ambiguity (distances alone can't tell a layout from its mirror image).
     # "ccw": walking MA -> A1 -> A2 -> A3 goes counter-clockwise seen from above.
     # "cw": clockwise.
+    #
+    # HARDWARE CHECK: this is a promise about how the crew PLACED the anchors.
+    # Stand above the stage (or look at a floor plan) and walk MA -> A1 -> A2
+    # -> A3: if that turns left (counter-clockwise), use "ccw". If it is set
+    # wrong, calibration still passes, but the whole layout comes out
+    # mirrored (stage left and stage right swapped) and nothing will warn you.
+    # Check once with someone standing near a known anchor.
     winding: str = "ccw"
 
 
@@ -92,6 +141,10 @@ class EKFConfig:
 
     # Starting standard deviation of each range measurement, in meters. The
     # adaptive noise learning moves each anchor's value from here.
+    # Deliberately a bit pessimistic: the simulator uses 3 cm noise.
+    # HARDWARE CHECK: once real boards range, measure the standard deviation
+    # of ~200 ranges at a fixed distance with clear line of sight. Setting
+    # this near that value (rounded up) helps a new track settle faster.
     range_sigma_m: float = 0.10
 
     # Random-acceleration strength of the constant-velocity motion model, in
@@ -100,10 +153,18 @@ class EKFConfig:
     accel_sigma_mps2: float = 1.5
 
     # Uncertainty given to a brand-new track's position and velocity.
+    # A new track starts at a direct position fix with zero velocity; these
+    # say "the fix could be ~0.5 m off and the actor could be moving at
+    # ~1 m/s", so the first few updates are allowed to move it a lot.
     init_pos_sigma_m: float = 0.5
     init_vel_sigma_mps: float = 1.0
 
     # TDMA superframe length in seconds (100 ms -> 10 Hz, TRA-CB-05).
+    # The tracker turns superframe-number differences into seconds with this,
+    # so it has to match the firmware's real period.
+    # HARDWARE CHECK: confirm the master anchor's beacon period. If it is
+    # really e.g. 105 ms, every velocity estimate is 5 % off and the motion
+    # model fights the measurements.
     superframe_period_s: float = 0.1
 
     # A new track needs at least this many anchors in one frame to get a
@@ -112,10 +173,16 @@ class EKFConfig:
 
     # If no update arrives for this long, the old state is stale: restart the
     # track from a fresh fix instead of predicting across the gap.
+    # (Example: a wearable's battery connector blips and it misses 15
+    # superframes; predicting 1.5 s ahead at the old velocity would put the
+    # actor somewhere silly, so it restarts instead.)
     max_gap_s: float = 1.0
 
     # Restart the track if the NIS (surprise score) stays above
     # reset_nis_ratio x (number of anchors) for this many frames in a row.
+    # Healthy NIS is about 1 per anchor, so 25x is "every reading is ~5 sigma
+    # off", for a full second (10 frames). It's a last-resort recovery for a
+    # filter that got stuck on a wrong position, not part of normal tracking.
     reset_after_bad_frames: int = 10
     reset_nis_ratio: float = 25.0
 
@@ -155,9 +222,15 @@ class EKFConfig:
 
 @dataclass
 class AdaptationConfig:
-    """Settings for the adaptive rules (tracking/adaptation.py)."""
+    """Settings for the adaptive rules (tracking/adaptation.py).
+
+    The three rules can each be switched off with their enable_* flag, e.g. to
+    compare against a plain EKF on a recorded rehearsal. With all three off
+    the filter is a plain EKF with fixed R and Q.
+    """
 
     # --- Per-anchor noise learning ---------------------------------------
+    # Learns how noisy each anchor's ranges currently are (R per anchor).
     enable_noise_learning: bool = True
     # Forgetting factors: how much of the old noise estimate to keep each frame.
     # A factor b "remembers" roughly the last 1/(1-b) frames. Two factors are
@@ -175,10 +248,15 @@ class AdaptationConfig:
     # Bounds on each anchor's learned range standard deviation, in meters.
     # The floor stops the filter becoming overconfident; the ceiling stops one
     # anchor being ignored forever.
+    # HARDWARE CHECK: the floor should be about the real line-of-sight noise
+    # of the boards (3 cm matches the simulator). If real boards are noisier,
+    # raise it; if it's far below the real noise, the filter gets jumpy.
     noise_sigma_min_m: float = 0.03
     noise_sigma_max_m: float = 1.0
 
     # --- Blocked-signal (NLOS) gate ---------------------------------------
+    # Catches single readings in one frame that are much further off than
+    # expected (e.g. an actor suddenly steps in front of an anchor).
     enable_nlos_gate: bool = True
     # Chi-square threshold for one range (1 degree of freedom). 6.63 is the
     # 99 % point: a healthy reading exceeds it only 1 time in 100.
@@ -188,6 +266,8 @@ class AdaptationConfig:
     gate_mode: str = "inflate"
 
     # --- Motion adaptation -------------------------------------------------
+    # Raises the process noise Q when the actor's motion stops matching the
+    # constant-velocity model (starting, stopping, turning).
     enable_motion_adaptation: bool = True
     # Number of recent frames averaged to decide whether the motion model fits.
     # Short (0.5 s), so the filter loosens up quickly when an actor sets off.
@@ -202,7 +282,12 @@ class AdaptationConfig:
 
 @dataclass
 class TractorConfig:
-    """The whole app configuration: one section per subsystem."""
+    """The whole app configuration: one section per subsystem.
+
+    ``TractorConfig()`` with no arguments gives every default. Most functions
+    in the app accept ``config=None`` and build this themselves.
+    Each field matches a [section] in config.toml.
+    """
 
     ranging: RangingConfig = field(default_factory=RangingConfig)
     calibration: CalibrationConfig = field(default_factory=CalibrationConfig)
@@ -215,15 +300,30 @@ def _fill(section: Any, values: dict[str, Any], where: str) -> None:
 
     Rejecting typos ("range_sigma" instead of "range_sigma_m") matters: a
     silently ignored setting is very hard to notice on a rehearsal day.
+
+    Args:
+        section: The config dataclass to modify in place (e.g. config.ekf).
+        values: The table read from TOML for that section, {key: value}.
+        where: Dotted name of the section, only used in error messages.
+
+    Raises:
+        ValueError: If ``values`` contains a key the dataclass doesn't have.
+
+    Note: values are NOT type-checked. ``range_sigma_m = "0.1"`` (a string)
+    in the TOML would be accepted here and fail later inside the math.
     """
+    # Every field name the dataclass defines, e.g. {"range_sigma_m": Field(...), ...}.
     known = {f.name: f for f in fields(section)}
     for key, value in values.items():
         if key not in known:
             raise ValueError(f"Unknown config key '{where}.{key}'")
         current = getattr(section, key)
         if is_dataclass(current):
+            # A nested section: recurse into it instead of replacing it.
             _fill(current, value, f"{where}.{key}")
         else:
+            # A plain value (number, string, bool, or a dict like
+            # antenna_delay_m): replace the default wholesale.
             setattr(section, key, value)
 
 
@@ -236,12 +336,23 @@ def load_config(path: Optional[str | Path] = None) -> TractorConfig:
 
     Returns:
         A TractorConfig with defaults overridden by the file's values.
+
+    Raises:
+        ValueError: Unknown [section] or key in the file.
+        tomllib.TOMLDecodeError: The file is not valid TOML.
+
+    Careful: a MISSING file is not an error, it silently gives all
+    defaults. If you edit config.toml and nothing changes, check the path
+    you passed (relative paths are relative to the current working directory,
+    not to this file).
     """
     config = TractorConfig()
     if path is None or not Path(path).exists():
         return config
+    # tomllib needs the file opened in binary mode ("rb").
     with open(path, "rb") as f:
         data = tomllib.load(f)
+    # data looks like {"ekf": {"range_sigma_m": 0.1, ...}, "ranging": {...}}.
     for section_name, values in data.items():
         if not hasattr(config, section_name):
             raise ValueError(f"Unknown config section '[{section_name}]'")

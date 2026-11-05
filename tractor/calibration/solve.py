@@ -21,6 +21,16 @@ Step 4 (align):
         * the mirror image is chosen so MA -> A1 -> A2 -> A3 runs
           counter-clockwise (or clockwise, per CalibrationConfig.winding).
     Turning this into a "downstage" stage frame is a later step.
+
+Counting unknowns: 4 anchors x 2 coordinates = 8 numbers, minus 3 fixed by the
+convention (MA's x and y, A1's y) = 5 unknowns. There are 6 measured
+distances, so there is exactly one spare measurement. That spare is what
+lets calibrate.validate detect a bad pair at all. With 3 anchors there
+would be no spare and any (possible) set of distances would "fit" perfectly.
+
+HARDWARE CHECK: if the real layout ever comes out mirrored (stage left and
+right swapped), the anchors were placed in the opposite direction to
+CalibrationConfig.winding; change ``winding`` in config.toml, not the code.
 """
 
 from __future__ import annotations
@@ -33,7 +43,13 @@ from tractor.types import AnchorLayout, PairDistance
 
 
 def distance_matrix(pairs: list[PairDistance], anchor_ids: tuple[str, ...]) -> np.ndarray:
-    """Build the symmetric n x n matrix of measured distances (m), zero diagonal."""
+    """Build the symmetric n x n matrix of measured distances (m), zero diagonal.
+
+    Row/column i is anchor_ids[i]. D[i, j] = D[j, i] = distance between them.
+    A pair missing from ``pairs`` would stay 0 here, which is why
+    clean.check_pairs must run first.
+    """
+    # Anchor name -> row number, e.g. {"MA": 0, "A1": 1, "A2": 2, "A3": 3}.
     index = {a: i for i, a in enumerate(anchor_ids)}
     D = np.zeros((len(anchor_ids), len(anchor_ids)))
     for p in pairs:
@@ -59,12 +75,18 @@ def classical_mds(D: np.ndarray) -> tuple[np.ndarray, float]:
         points are almost in a line, so the layout can't be solved reliably.
     """
     n = D.shape[0]
+    # Centering matrix: multiplying by J subtracts the mean of each row/column.
     J = np.eye(n) - np.ones((n, n)) / n
+    # Gram matrix (dot products between centered positions), from the
+    # squared distances alone.
     B = -0.5 * J @ (D ** 2) @ J
+    # eigh is for symmetric matrices (B is symmetric).
     eigvals, eigvecs = np.linalg.eigh(B)  # ascending order
     order = np.argsort(eigvals)[::-1]  # largest first
     top = np.clip(eigvals[order[:2]], 0.0, None)  # noise can make tiny ones negative
+    # Each eigenvector, scaled by sqrt(its eigenvalue), is one coordinate axis.
     X = eigvecs[:, order[:2]] * np.sqrt(top)
+    # Second eigenvalue / first = how "2D" the cloud is (0 = all in a line).
     flatness = float(top[1] / top[0]) if top[0] > 0 else 0.0
     return X, flatness
 
@@ -73,8 +95,18 @@ def signed_area(X: np.ndarray) -> float:
     """Shoelace formula: area of the polygon through the points in order.
 
     Positive means the points go counter-clockwise, negative clockwise.
+
+    Args:
+        X: n x 2 points, in the order they are visited (MA, A1, A2, A3).
+
+    Returns:
+        Signed area in m^2. Its magnitude is the polygon's area only if the
+        path doesn't cross itself; only the SIGN is used by align().
+
+    Example: (0,0) -> (15,0) -> (15,12) -> (0,12) gives +180 (ccw).
     """
     x, y = X[:, 0], X[:, 1]
+    # np.roll(y, -1) is "the next point's y" (wrapping from the last back to the first).
     return 0.5 * float(np.sum(x * np.roll(y, -1) - np.roll(x, -1) * y))
 
 
@@ -90,14 +122,28 @@ def align(X: np.ndarray, winding: str = "ccw") -> np.ndarray:
 
     Returns:
         New n x 2 array in the convention frame.
+
+    Raises:
+        ValueError: If winding is not "ccw" or "cw".
+
+    This only moves, rotates and (maybe) mirrors the points; distances
+    between them are unchanged. It's also used by tests and
+    scripts/run_sim_calibration.py to put the TRUE layout in the same frame
+    as the solved one so they can be compared.
+
+    Note: if the anchors were placed so the walk MA -> A1 -> A2 -> A3
+    crosses itself (e.g. A1 and A2 swapped, going across the diagonal), the
+    sign of the area isn't meaningful and the mirror choice may be wrong.
     """
     if winding not in ("ccw", "cw"):
         raise ValueError(f"winding must be 'ccw' or 'cw', not {winding!r}")
     X = X - X[0]  # translate: MA at the origin
     angle = np.arctan2(X[1, 1], X[1, 0])  # current direction of A1
+    # Standard 2D rotation by -angle, which swings A1 down onto the +x axis.
     c, s = np.cos(-angle), np.sin(-angle)
     X = X @ np.array([[c, -s], [s, c]]).T  # rotate A1 onto +x
     X[1, 1] = 0.0  # remove round-off
+    # Rotation can't change ccw/cw, only a mirror can, so check and mirror if needed.
     is_ccw = signed_area(X) > 0
     if is_ccw != (winding == "ccw"):
         X[:, 1] = -X[:, 1]  # mirror across the x axis (MA and A1 stay put)
@@ -124,23 +170,33 @@ def refine(X0: np.ndarray, pairs: list[PairDistance], anchor_ids: tuple[str, ...
         Refined n x 2 positions in the same frame.
     """
     index = {a: i for i, a in enumerate(anchor_ids)}
+    # For each measured pair, the two row numbers in X, e.g. [[0, 1], [0, 2], ...].
     pair_idx = np.array([(index[p.a], index[p.b]) for p in pairs])
     measured = np.array([p.distance_m for p in pairs])
     # Floor of 1 cm so a suspiciously tight pair doesn't get unlimited weight.
     weight = 1.0 / np.maximum([p.spread_m for p in pairs], 0.01)
 
     def unpack(params: np.ndarray) -> np.ndarray:
+        """Turn the solver's flat parameter vector back into an n x 2 layout.
+
+        params = [A1_x, A2_x, A2_y, A3_x, A3_y]  (for 4 anchors)
+        MA stays at (0, 0) and A1's y stays 0, because they aren't parameters.
+        """
         X = np.zeros_like(X0)
         X[1, 0] = params[0]  # A1's x; its y stays 0
         X[2:] = params[1:].reshape(-1, 2)
         return X
 
     def residuals(params: np.ndarray) -> np.ndarray:
+        """Per pair: (solved distance - measured distance) / spread. The solver minimizes these."""
         X = unpack(params)
         solved = np.linalg.norm(X[pair_idx[:, 0]] - X[pair_idx[:, 1]], axis=1)
         return (solved - measured) * weight
 
+    # Starting point for the solver, taken from the MDS guess (already aligned).
     start = np.concatenate([[X0[1, 0]], X0[2:].ravel()])
+    # soft_l1 with f_scale=3: residuals under ~3 (i.e. within ~3 spreads) are
+    # treated like normal least squares; bigger ones count less and less.
     result = least_squares(residuals, start, loss="soft_l1", f_scale=3.0)
     return unpack(result.x)
 
@@ -159,9 +215,16 @@ def solve_layout(
         (layout, residuals, reasons). residuals[(a, b)] = solved distance -
         measured distance (m). layout is None only if the anchors are too
         close to a line to solve.
+
+    Steps:
+        1. distances -> matrix -> MDS starting guess (+ flatness check),
+        2. align the guess (MA origin, A1 on +x, mirror per winding),
+        3. refine with robust least squares,
+        4. align again, then compute the residuals for calibrate.validate.
     """
     D = distance_matrix(pairs, anchor_ids)
     X_guess, flatness = classical_mds(D)
+    # Reject before solving: in a line, the sideways positions are undefined.
     if flatness < cfg.min_flatness_ratio:
         return None, {}, [
             f"anchors are nearly in a straight line (flatness {flatness:.3f} < {cfg.min_flatness_ratio}); "
@@ -171,6 +234,7 @@ def solve_layout(
     X = refine(align(X_guess, cfg.winding), pairs, anchor_ids)
     X = align(X, cfg.winding)  # refinement can't flip, but re-align to be safe
 
+    # Positive residual = the solved layout puts the pair FURTHER apart than measured.
     index = {a: i for i, a in enumerate(anchor_ids)}
     residuals = {}
     for p in pairs:

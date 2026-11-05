@@ -25,6 +25,14 @@ Tests in this file:
     * the per-frame processing time staying far inside the 100 ms superframe,
     * a track that STARTS while an anchor is already blocked (the start NLOS
       check), plus one known 4-anchor limit marked xfail.
+
+"xfail" = expected to fail: pytest reports it as XFAIL rather than as a
+failure. It documents a known limit instead of hiding it.
+
+HARDWARE CHECK: the simulator's NLOS model is "reads long by a set amount
+(+ random excess)". Once real blockage data exists (an actor standing in
+front of an anchor, a flat between wearable and anchor), record it with
+sources.write_log and check that the real excess looks like this.
 """
 
 from __future__ import annotations
@@ -115,6 +123,7 @@ def learned_sigma(tracker: Tracker, wearable: int = 1) -> dict[str, float]:
 # --- the simulator's obstacle model ---------------------------------------------
 
 def test_segments_cross():
+    """The line-crossing helper the obstacle model relies on."""
     assert segments_cross((0, 0), (2, 2), (0, 2), (2, 0))          # an X
     assert not segments_cross((0, 0), (1, 1), (2, 0), (3, 1))      # side by side
     assert not segments_cross((0, 0), (4, 0), (0, 1), (4, 1))      # parallel
@@ -253,6 +262,7 @@ START_PATHS = {
 @pytest.mark.parametrize("path_name", list(START_PATHS))
 @pytest.mark.parametrize("seed", range(2))
 def test_track_starts_while_anchor_blocked(path_name, bias_m, seed):
+    """A2 is already blocked when tracking begins: still within 10 cm, and better than plain."""
     path = START_PATHS[path_name]
     frames, _ = run(StageSim(ANCHORS, nlos_anchors={"A2": bias_m}, seed=seed), path, 15.0)
     plain, _ = run(StageSim(ANCHORS, nlos_anchors={"A2": bias_m}, seed=seed), path, 15.0, plain=True)
@@ -309,6 +319,7 @@ def test_start_check_needs_a_spare_anchor():
 
 
 def test_dropped_anchor_stays_out_during_warmup_then_rejoins():
+    """The anchor dropped at start is unused for the warm-up, then used again (still distrusted)."""
     sim = StageSim(ANCHORS, nlos_anchors={"A2": 0.5}, seed=0)
     tracker = Tracker(LAYOUT)
     used = []
@@ -340,5 +351,6 @@ def test_plain_ekf_is_not_given_start_distrust():
 ))
 @pytest.mark.parametrize("bias_m", [0.2, 0.3])
 def test_track_starts_standing_mid_stage_while_anchor_blocked(bias_m):
+    """Known limit (see the xfail reason above); passes only if the limit is ever fixed."""
     frames, _ = run(StageSim(ANCHORS, nlos_anchors={"A2": bias_m}, seed=2), static_path(7.0, 5.0), 15.0)
     assert p95(frames) < 0.10

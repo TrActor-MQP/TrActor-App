@@ -1,7 +1,11 @@
 # Author: Delia Jasper
 # Updated: 2026-11-03
 
-"""Tests for tractor/sources.py."""
+"""Tests for tractor/sources.py: log save/replay, ListSource, and the UsbSource stub.
+
+When UsbSource is implemented, add parser tests here built from a few REAL
+captured USB frames (hand-decoded), so the byte layout is pinned down.
+"""
 
 import pytest
 
@@ -23,11 +27,16 @@ def test_log_round_trip(tmp_path):
 
 
 def test_list_source():
+    """ListSource hands back exactly what it was given (it doesn't check types)."""
     src = ListSource(survey=[1, 2], records=[3])
     assert list(src.survey_samples()) == [1, 2]
     assert list(src.range_records()) == [3]
 
 
 def test_usb_source_is_a_clear_stub():
+    """Until the USB layouts exist, UsbSource must fail loudly, never return fake data.
+
+    Delete or replace this test once UsbSource is implemented.
+    """
     with pytest.raises(NotImplementedError):
         next(UsbSource("/dev/ttyACM0").range_records())

@@ -1,7 +1,16 @@
 # Author: Delia Jasper
 # Updated: 2026-11-03
 
-"""Tests for tractor/twr.py: raw DW3000 times -> meters."""
+"""Tests for tractor/twr.py: raw DW3000 times -> meters.
+
+Most of these run the simulator's raw_exchange (the formula run backwards)
+and check twr.py recovers the distance. They prove the two are consistent
+with EACH OTHER. They can't prove both match the real firmware.
+
+HARDWARE CHECK: once real boards range, add a test here with a few real
+(tround1, treply1, timesync) values captured at a tape-measured distance,
+and the distance they should give. That pins the real conventions down.
+"""
 
 import math
 
@@ -50,6 +59,7 @@ def test_missed_reply_returns_none():
 
 
 def test_antenna_delay_is_subtracted():
+    """Boards with 20 cm + 30 cm delay read 50 cm long; subtracting the pair bias fixes it."""
     sim = StageSim({}, range_sigma_m=0.0, antenna_delay_m={"A": 0.2, "B": 0.3}, seed=0)
     raw = sim.raw_exchange("A", "B", 4.0)
     bias = pair_bias_m({"A": 0.2, "B": 0.3}, "A", "B")

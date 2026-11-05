@@ -27,6 +27,38 @@ adapt_measurement_noise stubs).
 filterpy's ExtendedKalmanFilter does the core predict/update algebra; it is
 only used inside this class, so it can be swapped out without touching the
 rest of the app.
+
+One frame, end to end (AdaptiveEKF.process):
+
+    first frame / long gap?  -- yes -> NLOS-checked position fix -> start()
+            | no
+    predict(dt)                 move the state forward with constant velocity
+            |
+    update(ranges)              innovations -> adaptive rules -> Kalman update
+            |
+    stuck for 10+ frames?    -- yes -> restart from a fresh fix
+            |
+    PositionEstimate
+
+Kalman filter refresher (what each matrix means here):
+    x  (4x1)  state [px, py, vx, vy]
+    P  (4x4)  uncertainty of x (covariance)
+    F  (4x4)  how x moves forward in dt (transition_matrix)
+    Q  (4x4)  uncertainty ADDED by each predict, i.e. unknown accelerations
+              (process_noise)
+    z  (mx1)  the m ranges measured this frame
+    h(x)      ranges predicted from x (predicted_ranges)
+    H  (mx4)  derivative of h(x), the linearized measurement model (range_jacobian)
+    R  (mxm)  range noise, diagonal, one variance per anchor (set by the rules)
+    predict:  x <- F x,   P <- F P F^T + Q
+    update:   y = z - h(x),  S = H P H^T + R,  K = P H^T S^-1,
+              x <- x + K y,  P <- (I - K H) P
+
+HARDWARE CHECK: the state is 2D only. Anchor and wearable heights are handled
+before the filter (twr.to_floor_distance). The filter also assumes all
+ranges in one RANGE RECORD were taken at the same instant; in reality the
+four replies are spread over ~1-2 ms, which at walking speed (1.5 m/s) is
+only a few mm, so this is fine.
 """
 
 from __future__ import annotations
@@ -61,7 +93,14 @@ AMBIGUITY_FLOOR_M = 0.01
 
 
 def transition_matrix(dt: float) -> np.ndarray:
-    """F for constant velocity: position += velocity * dt, velocity unchanged."""
+    """F for constant velocity: position += velocity * dt, velocity unchanged.
+
+    Written out, for state [px, py, vx, vy]:
+        [[1, 0, dt, 0 ],
+         [0, 1, 0,  dt],
+         [0, 0, 1,  0 ],
+         [0, 0, 0,  1 ]]
+    """
     F = np.eye(4)
     F[0, 2] = F[1, 3] = dt
     return F
@@ -77,6 +116,14 @@ def process_noise(dt: float, accel_sigma: float) -> np.ndarray:
     Args:
         dt: Time step (s).
         accel_sigma: Random-acceleration standard deviation (m/s^2).
+
+    Returns:
+        4 x 4 matrix for [px, py, vx, vy]. x and y are independent (no
+        cross terms between the axes).
+
+    Size check: dt = 0.1 s, accel_sigma = 1.5 m/s^2 -> each predict adds
+    ~0.75 cm of position uncertainty and ~15 cm/s of velocity uncertainty
+    (one standard deviation).
     """
     q_pp = dt ** 4 / 4.0
     q_pv = dt ** 3 / 2.0
@@ -90,7 +137,15 @@ def process_noise(dt: float, accel_sigma: float) -> np.ndarray:
 
 
 def predicted_ranges(x: np.ndarray, anchors_xy: np.ndarray) -> np.ndarray:
-    """h(x): range from the state's position to each anchor, as a column (m x 1)."""
+    """h(x): range from the state's position to each anchor, as a column (m x 1).
+
+    Args:
+        x: State as a 4 x 1 column (filterpy's shape).
+        anchors_xy: (m, 2) positions of the anchors used this frame, in the
+            same order as the measured ranges.
+
+    filterpy calls this inside kf.update with ``hx_args=(used_xy,)``.
+    """
     diff = x[:2, 0] - anchors_xy  # (m, 2)
     return np.maximum(np.linalg.norm(diff, axis=1), MIN_RANGE_M).reshape(-1, 1)
 
@@ -100,6 +155,13 @@ def range_jacobian(x: np.ndarray, anchors_xy: np.ndarray) -> np.ndarray:
 
     Row i is the unit vector from anchor i to the wearable, followed by zeros
     for velocity (a range says nothing directly about velocity).
+
+    Meaning: moving 1 cm straight away from anchor i raises its range by
+    1 cm; moving 1 cm sideways (perpendicular) barely changes it. That is
+    why one anchor alone only pins down the "toward/away" direction, and
+    why anchors on different sides of the stage are needed.
+
+    filterpy calls this inside kf.update with ``args=(used_xy,)``.
     """
     diff = x[:2, 0] - anchors_xy
     r = np.maximum(np.linalg.norm(diff, axis=1), MIN_RANGE_M)
@@ -123,18 +185,26 @@ def multilaterate(anchors_xy: np.ndarray, ranges: np.ndarray, iterations: int = 
 
     Returns:
         (x, y) as a length-2 array.
+
+    All ranges get equal weight here (no per-anchor noise), and there is no
+    outlier rejection; nlos_checked_fix wraps this to handle one bad anchor.
+    With exactly 3 anchors in a straight line the answer is ambiguous
+    (mirror image either side of the line); with 4 corner anchors that can't
+    happen.
     """
+    # 1) Linear guess, using anchor 0 as the reference.
     a0, r0 = anchors_xy[0], ranges[0]
     A = 2.0 * (anchors_xy[1:] - a0)
     b = (np.sum(anchors_xy[1:] ** 2, axis=1) - np.sum(a0 ** 2)) - (ranges[1:] ** 2 - r0 ** 2)
     p = np.linalg.lstsq(A, b, rcond=None)[0]
+    # 2) Gauss-Newton: linearize the ranges around p, solve for a small step, repeat.
     for _ in range(iterations):
         diff = p - anchors_xy
         r = np.maximum(np.linalg.norm(diff, axis=1), MIN_RANGE_M)
-        J = diff / r[:, None]
+        J = diff / r[:, None]  # same unit vectors as range_jacobian
         step = np.linalg.lstsq(J, ranges - r, rcond=None)[0]
         p = p + step
-        if np.linalg.norm(step) < 1e-6:
+        if np.linalg.norm(step) < 1e-6:  # moved less than 1 micrometer: done
             break
     return p
 
@@ -180,17 +250,22 @@ def nlos_checked_fix(
     """
     m = len(ranges)
     if m < 4:
+        # No spare anchor: nothing can be tested, use every range.
         return multilaterate(anchors_xy, ranges), None, float("nan")
 
     candidates = []  # (disagreement, k, excess, fix) for each left-out anchor
     for k in range(m):
+        # Boolean mask: True for every anchor except k.
         others = np.arange(m) != k
         fix = multilaterate(anchors_xy[others], ranges[others])
         # How well the remaining anchors agree on this position (m).
         own_residuals = ranges[others] - np.linalg.norm(fix - anchors_xy[others], axis=1)
         disagreement = float(np.sqrt(np.mean(own_residuals ** 2)))
+        # How much LONGER the left-out anchor reads than this fix predicts (m).
+        # Positive = reads long (what a blockage does).
         excess = ranges[k] - float(np.linalg.norm(fix - anchors_xy[k]))
         candidates.append((disagreement, k, excess, fix))
+    # Best (most self-consistent) subset first.
     candidates.sort(key=lambda c: c[0])
     (best_dis, best_k, best_excess, best_fix), (runner_up_dis, *_) = candidates[0], candidates[1]
 
@@ -201,7 +276,9 @@ def nlos_checked_fix(
     # it's safer to keep them all.
     clear_winner = runner_up_dis > ambiguity_ratio * best_dis + AMBIGUITY_FLOOR_M
     if best_excess > threshold_m and clear_winner:
+        # Drop anchor best_k and start from the fix made without it.
         return best_fix, best_k, best_excess
+    # Not sure (or nothing reads long enough): use all anchors.
     return multilaterate(anchors_xy, ranges), None, best_excess
 
 
@@ -216,6 +293,17 @@ class AdaptiveEKF:
     Usage (the Tracker does this for every wearable):
         ekf = AdaptiveEKF(layout, config)
         estimate = ekf.process({"A1": 7.2, "A2": 9.8, ...}, dt=0.1, superframe=42)
+
+    Note this class takes ranges in METERS (already converted and
+    floor-corrected), not raw RANGE RECORDs; tracker.Tracker does that
+    conversion. That makes it easy to test with hand-made ranges.
+
+    Attributes worth looking at while debugging:
+        x, P          current state and covariance (copies)
+        initialized   False until the first fix (and after a failed restart)
+        adaptive      AdaptiveState: per-anchor learned noise, Q multiplier,
+                      warm-up counter
+        rules         the adaptive rules this filter runs
     """
 
     def __init__(
@@ -242,8 +330,11 @@ class AdaptiveEKF:
         # filterpy needs a measurement size up front; we pass H and R with the
         # right size on every update, so the value here doesn't matter.
         self.kf = ExtendedKalmanFilter(dim_x=4, dim_z=1)
+        # Per-anchor noise memory etc. for the adaptive rules.
         self.adaptive = initial_state(layout.ids, self.cfg)
+        # No position yet: the first process() call with enough anchors starts the track.
         self.initialized = False
+        # Consecutive frames with a very high NIS (see process()).
         self._bad_frames = 0
         self._start_dropped: str | None = None  # anchor the start NLOS check dropped
 
@@ -266,7 +357,11 @@ class AdaptiveEKF:
 
         The covariance is set wide (init_pos_sigma, init_vel_sigma) so the
         first few updates can move the estimate freely.
+
+        This only resets the Kalman state. The adaptive memory is reset
+        separately in _restart (which is what process() calls).
         """
+        # filterpy stores x as a 4 x 1 column vector.
         self.kf.x = np.array([[position_xy[0]], [position_xy[1]], [0.0], [0.0]])
         self.kf.P = np.diag([self.cfg.init_pos_sigma_m ** 2] * 2 + [self.cfg.init_vel_sigma_mps ** 2] * 2)
         self.initialized = True
@@ -276,6 +371,9 @@ class AdaptiveEKF:
         """Move the state forward by dt seconds with the constant-velocity model.
 
         Q is scaled by the motion-adaptation rule's current multiplier.
+
+        F and Q are rebuilt every call because dt changes when superframes
+        are missed (0.1 s normally, 0.2 s after one missed frame, ...).
         """
         self.kf.F = transition_matrix(dt)
         self.kf.Q = process_noise(dt, self.cfg.accel_sigma_mps2) * self.adaptive.q_scale
@@ -295,7 +393,12 @@ class AdaptiveEKF:
 
         Returns:
             The FrameContext (innovations, R used, flagged anchors, NIS).
+
+        Must be called after predict() for the same frame (process() does
+        this). Ranges for anchors not in the layout are ignored.
         """
+        # Keep only anchors we know the position of; fix their order once so
+        # ids[i], anchors_xy[i] and z[i] always refer to the same anchor.
         ids = [a for a in ranges if a in self.layout.positions]
         anchors_xy = np.array([self.layout.xy(a) for a in ids])
         z = np.array([ranges[a] for a in ids])
@@ -321,6 +424,8 @@ class AdaptiveEKF:
             rule.before_update(frame, self.adaptive)
 
         # 3. Kalman update with the chosen readings and their per-anchor R.
+        #    filterpy calls range_jacobian / predicted_ranges itself, passing
+        #    used_xy as the extra argument.
         use = frame.use
         if np.any(use):
             used_xy = anchors_xy[use]
@@ -333,11 +438,14 @@ class AdaptiveEKF:
                 hx_args=(used_xy,),
             )
             # NIS = nu^T S^-1 nu: one "surprise" number for the whole frame.
+            # (kf.y and kf.S are the innovation and its covariance that
+            # filterpy stored during the update above.)
             frame.nis = float((self.kf.y.T @ np.linalg.solve(self.kf.S, self.kf.y)).item())
 
         # 4. Rules that react to the finished update.
         for rule in self.rules:
             rule.after_update(frame, self.adaptive)
+        # Count down the post-start warm-up (one frame per update).
         if self.adaptive.warmup_frames_left > 0:
             self.adaptive.warmup_frames_left -= 1
         return frame
@@ -353,15 +461,27 @@ class AdaptiveEKF:
         Returns:
             The new PositionEstimate, or None if the track can't start yet
             (fewer than min_anchors_to_start ranges).
+
+        Cases, in order:
+            1. Not started yet, first frame, or gap > max_gap_s:
+               start from a fresh fix (needs 3+ anchors, else return None).
+            2. Started, but no anchors heard: predict only (the estimate
+               coasts on its velocity and its uncertainty grows).
+            3. Normal: predict + update. If the filter has been "too
+               surprised" for reset_after_bad_frames frames in a row,
+               restart from a fresh fix.
         """
         ids = [a for a in ranges if a in self.layout.positions]
+        # Enough anchors heard this frame for a direct position fix?
         can_fix = len(ids) >= self.cfg.min_anchors_to_start
 
         # Start (or restart after a long gap) from a direct position fix.
         if not self.initialized or dt is None or dt > self.cfg.max_gap_s:
             if not can_fix:
+                # Can't start here; mark as not started so the next frame tries again.
                 self.initialized = False
                 return None
+            # dropped = anchor left out as blocked by the start NLOS check, or None.
             dropped = self._restart(ranges, ids)
             return self._estimate(superframe, [a for a in ids if a != dropped],
                                   (dropped,) if dropped else (), nis=float("nan"), reinitialized=True)
@@ -381,6 +501,7 @@ class AdaptiveEKF:
             return self._estimate(superframe, [a for a in ids if a != dropped],
                                   (dropped,) if dropped else (), frame.nis, reinitialized=True)
 
+        # Normal frame: report which anchors were used and which were distrusted.
         used = tuple(a for a, u in zip(frame.anchor_ids, frame.use) if u)
         return self._estimate(superframe, used, tuple(sorted(frame.flagged)), frame.nis)
 
@@ -388,6 +509,13 @@ class AdaptiveEKF:
 
     def _restart(self, ranges: dict[str, float], ids: list[str]) -> str | None:
         """Start the track from an NLOS-checked position fix.
+
+        Also resets the adaptive memory (every anchor back to the default
+        noise, Q multiplier back to 1) and starts the warm-up countdown.
+
+        Args:
+            ranges: {anchor_id: floor range (m)} for this frame.
+            ids: The anchors from ``ranges`` that are in the layout (3+).
 
         Returns:
             The anchor dropped as blocked, or None.
@@ -408,6 +536,7 @@ class AdaptiveEKF:
         # level. Otherwise the noise learning sees the GOOD anchors disagree with
         # the blocked one and, at a fresh start, can't tell which side is wrong.
         # It still re-trusts the anchor within ~0.5 s once its path clears.
+        # (dropped is an index into ids; turn it into the anchor's name.)
         blocked = ids[dropped]
         # Only seed the distrust if noise learning is running: it is what
         # un-learns the distrust if the guess was wrong or the path clears.
@@ -419,6 +548,15 @@ class AdaptiveEKF:
         return blocked
 
     def _estimate(self, superframe, used, flagged, nis, reinitialized=False) -> PositionEstimate:
+        """Package the current filter state into a PositionEstimate.
+
+        Args:
+            superframe: Superframe number to stamp on it.
+            used: Anchors whose ranges went into this frame.
+            flagged: Anchors distrusted this frame.
+            nis: This frame's NIS (NaN if there was no update).
+            reinitialized: True if the track (re)started this frame.
+        """
         px, py, vx, vy = self.x
         return PositionEstimate(
             wearable=self.wearable, superframe=superframe, x=px, y=py, vx=vx, vy=vy,

@@ -9,6 +9,17 @@ RANGE RECORD (one wearable, one superframe) it:
     2. works out how much time passed from the superframe numbers,
     3. hands the ranges to that wearable's AdaptiveEKF,
     4. returns the PositionEstimate for the GUI.
+
+A new filter is created automatically the first time a wearable address is
+seen; filters are never removed (a wearable that goes quiet just restarts
+from a fresh fix when it comes back, because of EKFConfig.max_gap_s).
+
+HARDWARE CHECK (timing): dt comes ONLY from superframe numbers, never from
+the PC clock, so USB delays and PC hiccups don't affect the filter. That
+relies on the superframe number in each record being correct (see
+types.RangeRecord). Records for one wearable must arrive in order: an
+old record arriving late looks like a ~6553 s jump forward (the modulo
+wraps it), which restarts that wearable's track.
 """
 
 from __future__ import annotations
@@ -33,12 +44,29 @@ def wearable_node_name(address: int) -> str:
     TODO: addresses are handed out at startup in admission order, so the same
     board can get a different address next time. Once WEARABLE FOUND (0x83) is
     parsed, key antenna delays by the board's device ID instead.
+
+    Example: address 3 -> "W3", so config.toml would hold
+    ``antenna_delay_m = { ..., W3 = 0.04 }``.
+
+    HARDWARE CHECK: until the TODO is done, a per-wearable antenna delay in
+    config.toml may be applied to the WRONG board after a restart. If the
+    wearables' delays are all similar, leave them out (0) and fold an
+    average into the anchors' values instead.
     """
     return f"W{address}"
 
 
 class Tracker:
-    """Keeps one filter per wearable and routes each record to the right one."""
+    """Keeps one filter per wearable and routes each record to the right one.
+
+    Attributes:
+        layout: Anchor positions every filter uses.
+        config: App configuration shared by every filter.
+        filters: {wearable address: AdaptiveEKF}. Useful for debugging,
+            e.g. ``tracker.filters[1].adaptive.r_var``.
+
+    Not thread-safe: call process() from one thread only.
+    """
 
     def __init__(
         self,
@@ -57,10 +85,23 @@ class Tracker:
         self.config = config or TractorConfig()
         self.rules_factory = rules_factory
         self.filters: dict[int, AdaptiveEKF] = {}
+        # Last superframe number seen per wearable, used to compute dt.
         self._last_superframe: dict[int, int] = {}
 
     def ranges_from_record(self, record: RangeRecord) -> dict[str, float]:
-        """Raw entries -> {anchor_id: floor distance (m)}; missed replies are left out."""
+        """Raw entries -> {anchor_id: floor distance (m)}; missed replies are left out.
+
+        For each entry: subtract the anchor + wearable antenna delays
+        (twr.distance_m), then remove the height difference
+        (twr.to_floor_distance). Entries for anchors that aren't in the
+        layout are skipped.
+
+        Example result: {"A1": 7.21, "A3": 9.84, "MA": 4.02} (A2 missed).
+
+        Handy for real-hardware checks: call this on records from a wearable
+        standing at a tape-measured spot and compare each range with the
+        true floor distance to each anchor.
+        """
         ranging = self.config.ranging
         node = wearable_node_name(record.wearable)
         ranges = {}
@@ -69,7 +110,7 @@ class Tracker:
                 continue
             bias = pair_bias_m(ranging.antenna_delay_m, entry.anchor, node)
             d = distance_m(entry.tround1, entry.treply1, entry.timesync, bias)
-            if d is not None:
+            if d is not None:  # None = missed reply
                 ranges[entry.anchor] = to_floor_distance(d, ranging.height_offset_m)
         return ranges
 
@@ -78,10 +119,14 @@ class Tracker:
 
         The superframe number is 16 bits and wraps, so the difference is taken
         modulo 65536. Dropped superframes simply make dt a multiple of 100 ms.
+
+        Example: last = 65535, now = 1 -> (1 - 65535) % 65536 = 2 frames = 0.2 s.
+        Returns 0.0 for a repeat of the same superframe (process() skips it).
         """
         last = self._last_superframe.get(record.wearable)
         if last is None:
             return None
+        # Python's % always gives a non-negative result here, which handles the wrap.
         frames = (record.superframe - last) % SUPERFRAME_MODULUS
         return frames * self.config.ekf.superframe_period_s
 
@@ -95,15 +140,26 @@ class Tracker:
         dt = self._dt(record)
         if dt == 0.0:
             return None  # same superframe twice: a repeated USB message
+        # Remember this superframe even if the track can't start yet, so the
+        # next record's dt is measured from here.
         self._last_superframe[record.wearable] = record.superframe
 
+        # First record from this wearable: give it its own filter (and its
+        # own rule objects, since rules keep per-wearable state).
         if record.wearable not in self.filters:
             rules = list(self.rules_factory()) if self.rules_factory else None
             self.filters[record.wearable] = AdaptiveEKF(self.layout, self.config, rules, record.wearable)
         return self.filters[record.wearable].process(self.ranges_from_record(record), dt, record.superframe)
 
     def run(self, records: Iterable[RangeRecord]) -> Iterator[PositionEstimate]:
-        """Process a stream of records (from any DataSource), yielding estimates."""
+        """Process a stream of records (from any DataSource), yielding estimates.
+
+        Records that give no estimate (duplicates, a track that can't start
+        yet) are silently skipped. Example::
+
+            for estimate in tracker.run(source.range_records()):
+                print(estimate.wearable, estimate.x, estimate.y)
+        """
         for record in records:
             estimate = self.process(record)
             if estimate is not None:

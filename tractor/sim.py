@@ -22,6 +22,25 @@ What it models:
     * missed replies (dropouts),
     * tick quantization of every timestamp.
 
+What it does NOT model (so real hardware may behave differently):
+    * anchors and wearables at different heights from each other in the
+      SURVEY (survey ranges are always 2D here),
+    * multipath (a reflection that arrives first, or a range that jumps
+      between two values),
+    * received-power effects (DW3000 ranges shift slightly with signal
+      strength: "range bias vs. RX level"), so close-range and far-range
+      biases differ,
+    * the human body: a wearable on a belt is partly blocked by its own
+      wearer for anchors behind them, which changes as the actor turns,
+    * clock drift over time (each crystal's error is constant here),
+    * USB packet loss, duplicates or out-of-order records,
+    * correlated noise (here every exchange's noise is independent).
+
+HARDWARE CHECK: once real data exists, compare its statistics with the sim:
+range noise (``range_sigma_m``, default 3 cm), dropout rate, typical
+Timesync values, and how much a person standing in the path adds. Updating
+the StageSim defaults to match makes every test and script more realistic.
+
 Typical use::
 
     sim = StageSim(default_stage_anchors(), seed=1)
@@ -48,9 +67,14 @@ from tractor.constants import (
 from tractor.types import RangeEntry, RangeRecord, SurveySample
 
 # A path is any function of time (seconds) that returns the true (x, y).
+# (Named Path for readability; it has nothing to do with pathlib.Path.)
 Path = Callable[[float], tuple[float, float]]
 
 # Order anchors answer a wearable's TWR INIT during tracking (TRA-CB-05).
+# Slot k replies 500 us + k x 300 us after the INIT (see range_record).
+# HARDWARE CHECK: compare with the real firmware's reply slots. The order
+# itself doesn't matter to the app, but the reply delay sets how much
+# clock error the Timesync correction has to remove.
 TRACKING_REPLY_ORDER = ("A1", "A2", "A3", "MA")
 
 
@@ -60,6 +84,13 @@ def default_stage_anchors(width_m: float = 15.0, depth_m: float = 12.0) -> dict[
     Placed counter-clockwise (MA -> A1 -> A2 -> A3), which matches the default
     ``CalibrationConfig.winding``. MA is at the origin and A1 on the +x axis,
     so this is already in the frame calibration produces.
+
+    Args:
+        width_m: Stage width along x (MA -> A1), meters.
+        depth_m: Stage depth along y (A1 -> A2), meters.
+
+    Returns:
+        {"MA": (0, 0), "A1": (width, 0), "A2": (width, depth), "A3": (0, depth)}.
     """
     return {"MA": (0.0, 0.0), "A1": (width_m, 0.0), "A2": (width_m, depth_m), "A3": (0.0, depth_m)}
 
@@ -91,13 +122,23 @@ def segments_cross(p1, p2, q1, q2) -> bool:
     opposite sides of the line through p1-p2, AND p1 and p2 lie on opposite
     sides of the line through q1-q2. ``side`` is the sign of the 2D cross
     product, which says whether point c is left (+) or right (-) of a->b.
+
+    Args:
+        p1, p2: End points of the first segment, e.g. wearable and anchor.
+        q1, q2: End points of the second segment, e.g. an Obstacle.
+
+    Known gap: two segments lying on the SAME line count as crossing even
+    if they don't overlap (all four sides are 0). That doesn't happen in the
+    current scenarios.
     """
 
     def side(a, b, c) -> float:
+        """2D cross product (b - a) x (c - a): > 0 left of a->b, < 0 right, 0 on the line."""
         return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
 
     d1, d2 = side(q1, q2, p1), side(q1, q2, p2)
     d3, d4 = side(p1, p2, q1), side(p1, p2, q2)
+    # A product <= 0 means the two points are on opposite sides (or one is on the line).
     return d1 * d2 <= 0 and d3 * d4 <= 0
 
 
@@ -126,6 +167,10 @@ class StageSim:
         height_offset_m: True height difference between anchor and wearable
             antennas during tracking (m).
         seed: Random seed, so every run of a test sees the same numbers.
+
+    All the randomness comes from one generator (self.rng), so results
+    depend on the ORDER of calls too: e.g. adding an extra survey() call
+    before a tracking run changes the tracking noise as well.
     """
 
     anchors: dict[str, tuple[float, float]]
@@ -141,6 +186,7 @@ class StageSim:
     seed: Optional[int] = None
 
     def __post_init__(self) -> None:
+        """Set up the random generator (runs automatically after the dataclass __init__)."""
         self.rng = np.random.default_rng(self.seed)
         # Each node's crystal error in parts per million, drawn once and kept
         # (a real crystal's error drifts slowly; constant is close enough).
@@ -149,7 +195,11 @@ class StageSim:
     # -- low level ---------------------------------------------------------
 
     def _node_ppm(self, node: str) -> float:
-        """Crystal error of a node in ppm (created the first time it's asked for)."""
+        """Crystal error of a node in ppm (created the first time it's asked for).
+
+        Tests can set ``sim._ppm`` directly to force specific values
+        (tests/test_twr.py does this).
+        """
         if node not in self._ppm:
             self._ppm[node] = float(self.rng.normal(0.0, self.clock_ppm_sigma))
         return self._ppm[node]
@@ -176,7 +226,10 @@ class StageSim:
         return self._nlos_error(self.nlos_anchors.get(anchor, 0.0) + self.obstacle_bias(position, self.anchors[anchor]))
 
     def _nlos_error(self, bias_m: float) -> float:
-        """The NLOS error for one exchange: the bias plus its random excess (m)."""
+        """The NLOS error for one exchange: the bias plus its random excess (m).
+
+        A clear path (bias 0) gets no excess at all; only blocked paths jitter.
+        """
         if bias_m <= 0.0 or self.nlos_spread_m <= 0.0:
             return bias_m
         return bias_m + float(self.rng.exponential(self.nlos_spread_m))
@@ -207,7 +260,7 @@ class StageSim:
             + self.antenna_delay_m.get(responder, 0.0)
             + extra_bias_m
         )
-        tof_s = apparent_m / SPEED_OF_LIGHT
+        tof_s = apparent_m / SPEED_OF_LIGHT  # one-way time of flight in real seconds
 
         # Each radio's counter runs at the nominal rate times (1 + its error).
         f_init = DW_TICKS_PER_SECOND * (1.0 + self._node_ppm(initiator) * 1e-6)
@@ -225,6 +278,9 @@ class StageSim:
         return tround1, treply1, timesync
 
     def _dropped(self) -> bool:
+        """Randomly decide whether this one reply is lost (True = lost)."""
+        # The first check avoids using up a random number when dropouts are off,
+        # so turning dropouts on/off doesn't shift every other random draw.
         return self.drop_probability > 0.0 and self.rng.random() < self.drop_probability
 
     # -- calibration -------------------------------------------------------
@@ -236,6 +292,10 @@ class StageSim:
         the other three reply in ascending order; this repeats N times per
         initiator. Missed replies are simply absent (the real R2 would carry a
         MISSED marker that the USB reader filters out).
+
+        Args:
+            n_per_initiator: N, exchanges per initiator (TRA-CB-05 plans 20).
+            anchor_ids: Anchors taking part, in the order they initiate.
 
         Returns:
             One SurveySample per successful reply (4 x 3 x N when nothing is dropped).
@@ -270,7 +330,14 @@ class StageSim:
             superframe: Superframe number to stamp on the record.
             wearable: Wearable short address.
             position: The wearable's TRUE (x, y) at this moment (m).
+
+        Returns:
+            A RangeRecord with one entry per anchor in TRACKING_REPLY_ORDER
+            (that exists in self.anchors). Dropped replies appear as entries
+            with MISSED_REPLY in both time fields, like the real R2.
         """
+        # Same naming as tracking.tracker.wearable_node_name, so antenna_delay_m
+        # keys like "W1" line up between the simulator and the tracker.
         node = f"W{wearable}"
         entries = []
         for slot, anchor in enumerate(TRACKING_REPLY_ORDER):
@@ -294,12 +361,20 @@ class StageSim:
 
 
 def static_path(x: float, y: float) -> Path:
-    """An actor standing still at (x, y)."""
+    """An actor standing still at (x, y). Returns a Path (function of time)."""
     return lambda t: (x, y)
 
 
 def circle_path(cx: float, cy: float, radius_m: float, speed_mps: float) -> Path:
-    """An actor walking a circle at constant speed, starting at angle 0."""
+    """An actor walking a circle at constant speed, starting at angle 0.
+
+    Args:
+        cx, cy: Center of the circle (m).
+        radius_m: Radius (m).
+        speed_mps: Walking speed along the circle (m/s). Counter-clockwise.
+
+    Starts at (cx + radius, cy). One lap takes 2*pi*radius / speed seconds.
+    """
     omega = speed_mps / radius_m  # angular speed, rad/s
     return lambda t: (cx + radius_m * math.cos(omega * t), cy + radius_m * math.sin(omega * t))
 
@@ -309,6 +384,14 @@ def waypoint_path(points: list[tuple[float, float]], speed_mps: float, pause_s: 
 
     Pauses give "stop and go" motion, which is what the motion-adaptation rule
     is for. After the last waypoint the actor stays there.
+
+    Args:
+        points: Waypoints (x, y) in meters, visited in order, starting at points[0].
+        speed_mps: Walking speed between waypoints (m/s).
+        pause_s: How long the actor stands still at each waypoint (s).
+
+    Note the speed changes instantly (0 -> full speed), which is harsher
+    than a real actor and a good stress test for the motion model.
     """
     # Precompute when each leg starts and how long walking it takes.
     legs = []
@@ -319,11 +402,15 @@ def waypoint_path(points: list[tuple[float, float]], speed_mps: float, pause_s: 
         t += walk + pause_s
 
     def position(time_s: float) -> tuple[float, float]:
+        """True (x, y) at time_s: walking a leg, paused at its end, or finished."""
         for start, walk, p0, p1 in legs:
             if time_s < start + walk:
+                # Still walking this leg: s = fraction walked so far (0..1),
+                # then interpolate along the straight line p0 -> p1.
                 s = max(0.0, (time_s - start) / walk) if walk > 0 else 1.0
                 return (p0[0] + s * (p1[0] - p0[0]), p0[1] + s * (p1[1] - p0[1]))
             if time_s < start + walk + pause_s:
+                # Arrived; pausing at the waypoint.
                 return p1
         return points[-1]
 
@@ -358,6 +445,7 @@ def simulate_tracking(
     n_frames = int(round(duration_s / period_s))
     for k in range(n_frames):
         t = k * period_s
+        # Let the test change the stage (e.g. switch a blockage on) before this frame.
         if on_frame is not None:
             on_frame(t, sim)
         truth = path(t)

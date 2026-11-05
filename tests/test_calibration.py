@@ -1,7 +1,21 @@
 # Author: Delia Jasper
 # Updated: 2026-11-03
 
-"""Tests for tractor/calibration (clean.py, solve.py, calibrate.py)."""
+"""Tests for tractor/calibration (clean.py, solve.py, calibrate.py).
+
+What is covered:
+    * clean.py: outlier removal, missing pairs, impossible triangles,
+    * solve.py: MDS exactness and the MA-origin / A1-on-+x / mirror convention,
+    * calibrate.py, end to end on simulated surveys: random layouts,
+      clockwise placement, anchors in a line, a dead anchor, a blocked pair,
+      a one-way blockage, and saving / loading anchors.toml.
+
+All surveys come from tractor.sim, so these prove the math is right for the
+SIMULATED hardware. They don't prove the real boards produce data the same
+way; that's what the HARDWARE CHECK notes in the library are for.
+
+Run just this file:  python -m pytest tests/test_calibration.py -v
+"""
 
 import math
 
@@ -55,6 +69,7 @@ def test_impossible_triangle_is_reported():
 # --- solve.py ---------------------------------------------------------------
 
 def test_mds_is_exact_for_perfect_distances():
+    """With noise-free distances, MDS positions reproduce every distance exactly."""
     truth = default_stage_anchors()
     X = np.array([truth[a] for a in ANCHOR_IDS])
     D = np.linalg.norm(X[:, None] - X[None, :], axis=2)
@@ -65,6 +80,7 @@ def test_mds_is_exact_for_perfect_distances():
 
 
 def test_align_convention_and_mirror():
+    """align() puts MA at 0, A1 on +x, and picks the mirror image matching winding."""
     # A layout given mirrored (clockwise) must come out counter-clockwise.
     X = np.array([[2.0, 1.0], [2.0, -9.0], [14.0, -9.0], [14.0, 1.0]])
     assert signed_area(X) > 0  # this order happens to be ccw...
@@ -79,6 +95,7 @@ def test_align_convention_and_mirror():
 
 @pytest.mark.parametrize("seed", range(5))
 def test_random_layouts_are_recovered(seed):
+    """Realistic surveys (noise, crystal error, dropouts) solve to within 2 cm of the truth."""
     # Anchors dropped roughly at the corners of a 15 x 12 m area, but not
     # exactly where planned, with 3 cm noise, crystal errors and 5 % dropouts.
     rng = np.random.default_rng(seed)
@@ -137,6 +154,8 @@ def test_one_way_blockage_warns():
 
 
 def test_layout_save_and_load(tmp_path):
+    """A layout written to anchors.toml reads back the same (to the 0.1 mm rounding)."""
+    # tmp_path is a pytest fixture: a fresh empty folder for this test.
     result = calibrate(StageSim(default_stage_anchors(), seed=6).survey(20))
     save_layout(result.layout, tmp_path / "anchors.toml")
     loaded = load_layout(tmp_path / "anchors.toml")
