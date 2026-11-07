@@ -13,7 +13,7 @@ Units: distances in meters, times in seconds unless a field name says
 
 Which stage makes / uses each type:
 
-    SurveySample      made by a DataSource          -> calibration.calibrate
+    CalSample      made by a DataSource          -> calibration.calibrate
     RangeEntry        part of a RangeRecord
     RangeRecord       made by a DataSource          -> tracking.Tracker.process
     PairDistance      made by calibration/clean.py  -> calibration/solve.py
@@ -34,31 +34,13 @@ from typing import Optional
 
 import numpy as np
 
-
-@dataclass
-class Gaussian:
-    """A Gaussian belief: a mean vector and its covariance matrix.
-
-    Not used by calibration or tracking at the moment; kept from the
-    skeleton code as a general-purpose container.
-
-    Attributes:
-        mean: Length-n vector of expected values.
-        cov: n x n covariance matrix (how uncertain each value is, and how
-            the uncertainties are related).
-    """
-
-    mean: np.ndarray
-    cov: np.ndarray
-
-
 # ---------------------------------------------------------------------------
 # Raw input (what arrives over USB-C, before any math)
 # ---------------------------------------------------------------------------
 
 
 @dataclass(frozen=True)
-class SurveySample:
+class CalSample:
     """One anchor-to-anchor ranging exchange from the calibration survey.
 
     The master anchor forwards one SURVEY RAW (0x82) USB message per CAL RANGE
@@ -73,7 +55,7 @@ class SurveySample:
         timesync: Initiator's raw clock-offset reading on that R1 (signed 16-bit).
 
     Example: during MA's turn as initiator, one INIT gets three replies, so
-    the app receives three SurveySamples with initiator="MA", the same seq,
+    the app receives three CalSamples with initiator="MA", the same seq,
     and responder="A1", "A2", "A3".
 
     HARDWARE CHECK: when the USB parser is written, confirm that

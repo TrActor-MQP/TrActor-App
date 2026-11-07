@@ -24,7 +24,7 @@ There are two phases at every startup:
 Data flow
 ---------
     DataSource (sources.py: USB / simulator / saved log)
-        |  raw SurveySample / RangeRecord objects (types.py)
+        |  raw CalSample / RangeRecord objects (types.py)
         v
     twr.py  (raw DW3000 ticks -> meters)
         |

@@ -34,21 +34,21 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Iterable, Iterator, Protocol
 
-from tractor.types import RangeEntry, RangeRecord, SurveySample
+from tractor.types import RangeEntry, RangeRecord, CalSample
 
 
 class DataSource(Protocol):
-    """Anything that can supply raw survey samples and range records.
+    """Anything that can supply raw calibration survey samples or range records.
 
     This is a ``Protocol`` (structural typing): a class doesn't have to
     inherit from DataSource, it only needs these two methods with these
     signatures. ListSource, UsbSource and ReplaySource all follow it.
     """
 
-    def survey_samples(self) -> Iterator[SurveySample]:
+    def cal_samples(self) -> Iterator[CalSample]:
         """Raw anchor-to-anchor exchanges from one calibration survey.
 
-        Should yield every SurveySample of ONE survey, then stop, so the
+        Should yield every CalSample of ONE survey, then stop, so the
         caller can collect them all with ``list(...)`` and calibrate.
         """
         ...
@@ -61,7 +61,7 @@ class DataSource(Protocol):
         """
         ...
 
-
+# Just for testing and sims
 class ListSource:
     """A DataSource backed by lists already in memory (simulator output, tests).
 
@@ -71,17 +71,17 @@ class ListSource:
         source = ListSource(survey=sim.survey(20))
     """
 
-    def __init__(self, survey: Iterable[SurveySample] = (), records: Iterable[RangeRecord] = ()):
+    def __init__(self, survey: Iterable[CalSample] = (), records: Iterable[RangeRecord] = ()):
         """
         Args:
-            survey: Survey samples to hand out from survey_samples().
+            survey: Survey samples to hand out from cal_samples().
             records: Range records to hand out from range_records().
         """
         # Copied into lists so the data can be iterated more than once.
         self._survey = list(survey)
         self._records = list(records)
 
-    def survey_samples(self) -> Iterator[SurveySample]:
+    def cal_samples(self) -> Iterator[CalSample]:
         """Yield the stored survey samples, in the order they were given."""
         return iter(self._survey)
 
@@ -89,7 +89,8 @@ class ListSource:
         """Yield the stored range records, in the order they were given."""
         return iter(self._records)
 
-
+# This part talks to the firmware, likely individual methods for handling each packet type,
+# saving each entry into a log of either calibration samples or range records.
 class UsbSource:
     """The real master anchor over USB-C (CDC-ACM serial, COBS framing).
 
@@ -99,7 +100,7 @@ class UsbSource:
         1. open the serial port (pyserial),
         2. split the stream on 0x00 bytes and COBS-decode each frame,
         3. check the CRC-16/CCITT,
-        4. parse 0x82 into SurveySamples and 0x84 into RangeRecords,
+        4. parse 0x82 into CalSamples and 0x84 into RangeRecords,
            mapping the u16 anchor addresses to "MA", "A1", "A2", "A3".
 
     HARDWARE CHECK (when writing the parser):
@@ -129,7 +130,7 @@ class UsbSource:
         self.port = port
         self.baudrate = baudrate
 
-    def survey_samples(self) -> Iterator[SurveySample]:
+    def cal_samples(self) -> Iterator[CalSample]:
         """Not implemented yet: always raises NotImplementedError."""
         raise NotImplementedError("USB message layouts for SURVEY RAW (0x82) are not defined yet")
 
@@ -143,7 +144,7 @@ class UsbSource:
 # ---------------------------------------------------------------------------
 
 
-def write_log(path: str | Path, survey: Iterable[SurveySample] = (), records: Iterable[RangeRecord] = ()) -> None:
+def write_log(path: str | Path, survey: Iterable[CalSample] = (), records: Iterable[RangeRecord] = ()) -> None:
     """Save raw data to a JSON-lines log file that ReplaySource can read back.
 
     Each line is one JSON object with a "type" tag, for example:
@@ -182,7 +183,7 @@ class ReplaySource:
         """
         Args:
             path: The .jsonl log file. It is only opened when data is asked
-                for, so a wrong path fails on the first survey_samples() /
+                for, so a wrong path fails on the first cal_samples() /
                 range_records() call, not here.
         """
         self.path = Path(path)
@@ -190,7 +191,7 @@ class ReplaySource:
     def _lines(self, kind: str) -> Iterator[dict]:
         """Yield every row of one type ("survey" or "range"), with the tag removed.
 
-        The file is re-read from the start on every call, so survey_samples()
+        The file is re-read from the start on every call, so cal_samples()
         and range_records() can each be called independently.
         """
         with open(self.path, encoding="utf-8") as f:
@@ -201,10 +202,10 @@ class ReplaySource:
                     if row.pop("type") == kind:
                         yield row
 
-    def survey_samples(self) -> Iterator[SurveySample]:
-        """Yield every saved SurveySample, in file order."""
+    def cal_samples(self) -> Iterator[CalSample]:
+        """Yield every saved CalSample, in file order."""
         for row in self._lines("survey"):
-            yield SurveySample(**row)
+            yield CalSample(**row)
 
     def range_records(self) -> Iterator[RangeRecord]:
         """Yield every saved RangeRecord, in file order."""

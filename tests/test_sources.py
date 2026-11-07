@@ -22,14 +22,14 @@ def test_log_round_trip(tmp_path):
     write_log(path, survey, records)
 
     replay = ReplaySource(path)
-    assert list(replay.survey_samples()) == survey
+    assert list(replay.cal_samples()) == survey
     assert list(replay.range_records()) == records
 
 
 def test_list_source():
     """ListSource hands back exactly what it was given (it doesn't check types)."""
     src = ListSource(survey=[1, 2], records=[3])
-    assert list(src.survey_samples()) == [1, 2]
+    assert list(src.cal_samples()) == [1, 2]
     assert list(src.range_records()) == [3]
 
 

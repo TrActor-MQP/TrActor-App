@@ -34,7 +34,7 @@ import numpy as np
 
 from tractor.config import CalibrationConfig, RangingConfig
 from tractor.twr import distance_m, pair_bias_m
-from tractor.types import PairDistance, SurveySample
+from tractor.types import PairDistance, CalSample
 
 # Scale factor that turns a median absolute deviation into a standard
 # deviation for normally distributed data.
@@ -44,7 +44,7 @@ MAD_TO_SIGMA = 1.4826
 
 
 def survey_distances(
-    samples: Iterable[SurveySample], ranging: RangingConfig
+    samples: Iterable[CalSample], ranging: RangingConfig
 ) -> dict[tuple[str, str], list[float]]:
     """Convert raw survey samples into distances, grouped by direction.
 
@@ -111,7 +111,7 @@ def robust_average(values: list[float], k: float, sigma_floor: float) -> tuple[f
 
 
 def estimate_pairs(
-    samples: Iterable[SurveySample],
+    samples: Iterable[CalSample],
     anchor_ids: tuple[str, ...],
     ranging: RangingConfig,
     cfg: CalibrationConfig,

@@ -40,7 +40,7 @@ from tractor.calibration.solve import solve_layout
 from tractor.config import CalibrationConfig, TractorConfig
 from tractor.constants import ANCHOR_IDS
 from tractor.sources import DataSource
-from tractor.types import AnchorLayout, CalibrationResult, SurveySample
+from tractor.types import AnchorLayout, CalibrationResult, CalSample
 
 
 def validate(residuals: dict[tuple[str, str], float], cfg: CalibrationConfig) -> tuple[float, list[str]]:
@@ -86,14 +86,14 @@ def validate(residuals: dict[tuple[str, str], float], cfg: CalibrationConfig) ->
 
 
 def calibrate(
-    samples: list[SurveySample] | tuple[SurveySample, ...],
+    samples: list[CalSample] | tuple[CalSample, ...],
     config: TractorConfig | None = None,
     anchor_ids: tuple[str, ...] = ANCHOR_IDS,
 ) -> CalibrationResult:
     """Run the full anchor calibration on one survey's raw samples.
 
     Args:
-        samples: Raw SurveySamples (from any DataSource).
+        samples: Raw CalSamples (from any DataSource).
         config: App configuration; defaults are used if None.
         anchor_ids: Anchors in the survey; the first is the origin.
 
@@ -140,15 +140,15 @@ def calibrate(
 def calibrate_from_source(source: DataSource, config: TractorConfig | None = None) -> CalibrationResult:
     """Collect one survey from a DataSource (USB, simulator, replay) and calibrate.
 
-    Blocks until the source's survey_samples() iterator ends, so for a live
+    Blocks until the source's cal_samples() iterator ends, so for a live
     USB source the survey must have a clear end (e.g. the master anchor
     signals "survey done").
 
-    HARDWARE CHECK: when UsbSource is written, make sure survey_samples()
+    HARDWARE CHECK: when UsbSource is written, make sure cal_samples()
     really does stop at the end of the survey; otherwise this call waits
     forever.
     """
-    return calibrate(list(source.survey_samples()), config)
+    return calibrate(list(source.cal_samples()), config)
 
 
 def save_layout(layout: AnchorLayout, path: str | Path) -> None:

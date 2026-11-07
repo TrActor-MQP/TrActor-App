@@ -64,7 +64,7 @@ from tractor.constants import (
     SUPERFRAME_MODULUS,
     TIMESYNC_SCALE,
 )
-from tractor.types import RangeEntry, RangeRecord, SurveySample
+from tractor.types import RangeEntry, RangeRecord, CalSample
 
 # A path is any function of time (seconds) that returns the true (x, y).
 # (Named Path for readability; it has nothing to do with pathlib.Path.)
@@ -285,7 +285,7 @@ class StageSim:
 
     # -- calibration -------------------------------------------------------
 
-    def survey(self, n_per_initiator: int = 20, anchor_ids: tuple[str, ...] = ANCHOR_IDS) -> list[SurveySample]:
+    def survey(self, n_per_initiator: int = 20, anchor_ids: tuple[str, ...] = ANCHOR_IDS) -> list[CalSample]:
         """Simulate the startup anchor survey.
 
         Follows TRA-CB-05: each anchor takes a turn as initiator; per exchange
@@ -298,9 +298,9 @@ class StageSim:
             anchor_ids: Anchors taking part, in the order they initiate.
 
         Returns:
-            One SurveySample per successful reply (4 x 3 x N when nothing is dropped).
+            One CalSample per successful reply (4 x 3 x N when nothing is dropped).
         """
-        samples: list[SurveySample] = []
+        samples: list[CalSample] = []
         seq = 0
         for initiator in anchor_ids:
             responders = [a for a in anchor_ids if a != initiator]
@@ -318,7 +318,7 @@ class StageSim:
                     tround1, treply1, timesync = self.raw_exchange(
                         initiator, responder, true_d, bias, reply_delay_s=500e-6 + 300e-6 * slot
                     )
-                    samples.append(SurveySample(initiator, responder, seq, tround1, treply1, timesync))
+                    samples.append(CalSample(initiator, responder, seq, tround1, treply1, timesync))
         return samples
 
     # -- tracking ----------------------------------------------------------
