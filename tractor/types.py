@@ -38,54 +38,56 @@ import numpy as np
 # Raw input (what arrives over USB-C, before any math)
 # ---------------------------------------------------------------------------
 
-
+# TODO: Fix once i know packet contents for anchor self cal
 @dataclass(frozen=True)
-class CalSample:
-    """One anchor-to-anchor ranging exchange from the calibration survey.
+class CalSample: # need to confirm packet contents with chase for anchor self cal
+    """NOT DONE: One anchor-to-anchor ranging exchange from the calibration survey.
 
-    The master anchor forwards one SURVEY RAW (0x82) USB message per CAL RANGE
-    R2 packet, and each R2 holds three of these (one per responder).
+    There are six pairs of anchors, each measured in both directions (a->b and b->a)
 
     Attributes:
-        initiator: Anchor that sent CAL RANGE INIT ("MA", "A1", ...).
-        responder: Anchor that answered with CAL RANGE R1.
-        seq: Sequence number of the INIT; groups the three responses of one exchange.
+        initiator: Anchor that sent CAL RANGE INIT, should always be "MA" (the master anchor).
+        responder1: The first anchor (unique ID) that answered with CAL RANGE R1.
         tround1: Initiator's INIT TX -> R1 RX time, in DW3000 ticks.
         treply1: Responder's INIT RX -> R1 TX time, in DW3000 ticks.
-        timesync: Initiator's raw clock-offset reading on that R1 (signed 16-bit).
+        timesync1: Initiator's raw clock-offset reading on that responder (signed 16-bit).
+        responder2: The second anchor (unique ID)v that answered with CAL RANGE R2.
+        tround2: Initiator's INIT TX -> R2 RX time, in DW3000 ticks.
+        treply2: Responder's INIT RX -> R2 TX time, in DW3000 ticks.
+        timesync2: Initiator's raw clock-offset reading on that responder (signed 16-bit).
+        responder3: The third anchor (unique ID) that answered with CAL RANGE R3.
+        tround3: Initiator's INIT TX -> R3 RX time, in DW3000 ticks.
+        treply3: Responder's INIT RX -> R3 TX time, in DW3000 ticks.
+        timesync3: Initiator's raw clock-offset reading on that responder (signed 16-bit).
 
-    Example: during MA's turn as initiator, one INIT gets three replies, so
-    the app receives three CalSamples with initiator="MA", the same seq,
-    and responder="A1", "A2", "A3".
-
-    HARDWARE CHECK: when the USB parser is written, confirm that
-        * the anchor names come from mapping the u16 short addresses to
-          "MA"/"A1"/"A2"/"A3" (constants.ANCHOR_IDS),
-        * tround1/treply1 are the u32 DIFFERENCES the firmware computed, not
-          raw 40-bit timestamps,
-        * timesync is the signed value the INITIATOR read (not the responder),
-        * missed replies are dropped (or have tround1 == MISSED_REPLY, which
-          calibration/clean.py also skips).
+    TODO: Figure out how many samples produce good outcomes
+    TODO: Figure out hardware ID mapping
+    TODO: Make sure missed replies are dropped
     """
 
     initiator: str
-    responder: str
-    seq: int
+    responder1: str
     tround1: int
     treply1: int
-    timesync: int
+    timesync1: int
+    responder2: str
+    tround2: int
+    treply2: int
+    timesync2: int
+    responder3: str
+    tround3: int
+    treply3: int
+    timesync3: int
 
 
 @dataclass(frozen=True)
 class RangeEntry:
     """One wearable-to-anchor exchange inside a tracking RANGE RECORD.
 
-    Same fields as a survey sample, but the wearable is always the initiator.
-    ``tround1 == constants.MISSED_REPLY`` means the wearable never heard this
-    anchor's R1, so the entry must be skipped.
+    Wearable is always the initiator.
 
     Attributes:
-        anchor: Which anchor answered ("MA", "A1", "A2", "A3").
+        anchor: UniqueID for relevant anchor ("MA", "A1", "A2", "A3").
         tround1: Wearable's INIT TX -> this anchor's R1 RX, in DW3000 ticks
             (counted on the WEARABLE's clock).
         treply1: Anchor's INIT RX -> R1 TX, in DW3000 ticks (counted on the
@@ -108,18 +110,17 @@ class RangeEntry:
 
 @dataclass(frozen=True)
 class RangeRecord:
-    """Everything one wearable reported in one superframe (USB message 0x84).
+    """Everything one wearable reported in one TDMA message (USB message 0x84).
 
     Attributes:
         superframe: 16-bit superframe number from the TDMA beacon (wraps at 65536).
-        wearable: Short address the master anchor assigned to the wearable.
+        wearableID: Unique identifier the master anchor assigns to a wearable.
         entries: One RangeEntry per anchor, in R1 reply order (A1, A2, A3, MA).
-        imu_raw: Raw (accel X, accel Z, gyro Y) counts, or None. Unused until heading work starts.
+        imu_raw: Raw (accel X, accel Z, gyro Y) counts, from wearable
 
     The tracker uses ``superframe`` to work out how much time passed since
-    this wearable's previous record (difference x 100 ms), and ``wearable``
-    to pick which filter to update. Entries for anchors that are not in the
-    calibrated layout are ignored.
+    this wearable's previous record (difference x 100 ms), and ``wearableID``
+    to pick which wearable object's filter to update. 
 
     HARDWARE CHECK: the entry ORDER doesn't matter to the code (each entry
     names its anchor), but ``superframe`` must be the number from the beacon
@@ -128,9 +129,9 @@ class RangeRecord:
     """
 
     superframe: int
-    wearable: int
-    entries: tuple[RangeEntry, ...]
-    imu_raw: Optional[tuple[int, int, int]] = None
+    wearableID: int
+    entries: tuple[RangeEntry, RangeEntry, RangeEntry, RangeEntry]
+    imu_raw: tuple[float, float, float]
 
 
 # ---------------------------------------------------------------------------
@@ -143,24 +144,23 @@ class PairDistance:
     """The cleaned-up distance between two anchors after averaging the survey.
 
     Attributes:
-        a, b: The two anchors, always in ANCHOR_IDS order (a before b).
+        anchorInit, anchorReply: The two anchors, always in ANCHOR_IDS order (anchorInit before anchorReply).
         distance_m: Robust average of all kept samples, both directions, in meters.
-        spread_m: Standard deviation of the kept samples, in meters.
+        stdev_m: Standard deviation of the kept samples, in meters.
         n_used: Number of samples kept after outlier removal.
         n_rejected: Number of samples thrown out as outliers.
-        direction_gap_m: |mean(a->b) - mean(b->a)|. A large gap usually means
-            one direction had a blocked line of sight. NaN if only one
-            direction had any data.
+        direction_gap_m: |mean(anchorInit->anchorReply) - mean(anchorReply->anchorInit)|. A large gap usually means
+            one direction had a blocked line of sight. NaN if only one direction had any data.
 
     With 4 anchors there are 6 pairs: MA-A1, MA-A2, MA-A3, A1-A2, A1-A3, A2-A3.
-    Each pair is measured in both directions (a starts the exchange, then b
-    starts it), and both directions should agree; see calibration/clean.py.
+    Each pair should be measured in both directions (anchorInit starts the exchange, then 
+    anchorReply starts it), and both directions should agree; see calibration/clean.py.
     """
 
-    a: str
-    b: str
+    anchorInit: str # was a
+    anchorReply: str # was b
     distance_m: float
-    spread_m: float
+    stdev_m: float
     n_used: int
     n_rejected: int
     direction_gap_m: float
@@ -170,35 +170,33 @@ class PairDistance:
 class AnchorLayout:
     """2D anchor positions in the stage frame, in meters.
 
-    ``positions`` maps an anchor ID to its (x, y). After calibration MA is at
+    ``relativePositions`` maps an anchor ID to its (x, y). After calibration MA is at
     (0, 0) and A1 is on the +x axis (see calibration/solve.py).
 
-    This is the only thing tracking needs from calibration. It can also be
-    built by hand, e.g. ``AnchorLayout({"MA": (0, 0), "A1": (15, 0), ...})``,
+    Can be built by: ``AnchorLayout({"MA": (0, 0), "A1": (15, 0), ...})``,
     for tests or for a stage where the anchor positions were tape-measured.
 
-    The frame is NOT tied to the stage itself yet: +x points from MA toward
-    A1, whatever direction that is in the room. Turning this into a
-    "downstage / stage-left" frame is a later step.
+    The frame is NOT in corrected coordinates yet: +x points from MA toward
+    A1, whatever direction that is in the room. 
     """
 
-    positions: dict[str, tuple[float, float]]
+    relativePositions: dict[str, tuple[float, float]]
 
     @property
     def ids(self) -> tuple[str, ...]:
-        """Anchor IDs in a stable order (the order they were put in ``positions``)."""
-        return tuple(self.positions)
+        """Anchor IDs in a stable order (the order they were put in ``relativePositions``)."""
+        return tuple(self.relativePositions)
 
     def xy(self, anchor_id: str) -> np.ndarray:
-        """Position of one anchor as a length-2 numpy array (meters).
+        """Relative position of one anchor as a length-2 numpy array (meters).
 
         Raises KeyError if ``anchor_id`` is not in the layout.
         """
-        return np.asarray(self.positions[anchor_id], dtype=float)
+        return np.asarray(self.relativePositions[anchor_id], dtype=float)
 
 
 @dataclass
-class CalibrationResult:
+class CalibrationResult: #this likely just needs to get redone
     """Outcome of one anchor-calibration run.
 
     Attributes:
@@ -240,34 +238,28 @@ class PositionEstimate:
     """The filter's estimate for one wearable after one superframe.
 
     Attributes:
-        wearable: Wearable short address.
+        wearableID: Wearable uniqueID.
         superframe: Superframe number this estimate belongs to.
         x, y: Position in the stage frame (meters).
         vx, vy: Velocity (meters/second).
-        cov: 4x4 state covariance for [x, y, vx, vy].
-        nis: Normalized innovation squared for this update (a "how surprised was
-            the filter" score; about equal to the number of anchors used when
-            things are healthy).
         used_anchors: Anchors whose ranges went into this update.
-        flagged_anchors: Anchors the adaptive rules distrusted this frame
-            (likely blocked line of sight).
-        reinitialized: True if the filter restarted from a fresh position fix.
+        flagged_anchors: Anchors the adaptive rules distrusted this frame, likely NLoS.
 
     Coordinates are in the same frame as the AnchorLayout the tracker was
     given (MA at the origin, A1 on +x). The position uncertainty in meters is
     roughly sqrt(cov[0, 0]) in x and sqrt(cov[1, 1]) in y.
-    ``nis`` is NaN on frames with no measurement update (a fresh start, or
-    nothing was heard).
     """
 
-    wearable: int
+    # TODO: These should be corrected coordinates
+
+    wearableID: int
     superframe: int
     x: float
     y: float
+    z: float 
+    theta: float
     vx: float
     vy: float
-    cov: np.ndarray
-    nis: float
+    vz: float
     used_anchors: tuple[str, ...]
     flagged_anchors: tuple[str, ...] = ()
-    reinitialized: bool = False

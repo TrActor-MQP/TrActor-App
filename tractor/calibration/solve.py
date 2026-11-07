@@ -41,6 +41,7 @@ from scipy.optimize import least_squares
 from tractor.config import CalibrationConfig
 from tractor.types import AnchorLayout, PairDistance
 
+# TODO: Fix after knowing true packet contents
 
 def distance_matrix(pairs: list[PairDistance], anchor_ids: tuple[str, ...]) -> np.ndarray:
     """Build the symmetric n x n matrix of measured distances (m), zero diagonal.

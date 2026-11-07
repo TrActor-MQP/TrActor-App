@@ -1,6 +1,8 @@
 # Author: Delia Jasper
 # Updated: 2026-11-03
 
+# TODO: This will be updated after Nic figures out hardware delays
+
 """Two-way-ranging math: raw DW3000 times -> distance in meters.
 
 The nodes never compute distances themselves. They send the raw times over

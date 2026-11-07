@@ -53,16 +53,6 @@ class RangingConfig:
     # Wearables are keyed "W<short address>" (e.g. "W1"); see
     # tracking/tracker.py::wearable_node_name for why that is temporary.
     #
-    # HARDWARE CHECK (how to measure): put two boards a known distance apart
-    # (e.g. 3.000 m, tape-measured antenna to antenna, clear line of sight),
-    # collect a few hundred ranges, and take (mean measured - true). That is
-    # the PAIR bias. With three boards measured pairwise (AB, AC, BC) you can
-    # solve for each board's own value: d_A = (AB + AC - BC) / 2, etc.
-    # HARDWARE CHECK (double correction): the DW3000 also has its own antenna
-    # delay registers (dwt_settxantennadelay / dwt_setrxantennadelay). If the
-    # firmware already sets those to calibrated values, the raw times are
-    # already corrected and these numbers should only hold what is LEFT OVER.
-    # Measure with the firmware you will actually run on show day.
     antenna_delay_m: dict[str, float] = field(default_factory=dict)
 
     # Height difference between the anchors' antennas and the wearable on the
@@ -75,15 +65,11 @@ class RangingConfig:
     # anchor <-> anchor and assumes all anchors are at the SAME height.
     # One number for all anchors: all anchor antennas are assumed to be at
     # the same height as each other.
-    # HARDWARE CHECK: measure floor-to-antenna height on each anchor stand
-    # and on a wearable worn on an actor's belt; set this to the difference.
-    # If the anchors are at different heights from EACH OTHER, the survey
-    # distances will be 3D too and the solved layout will be slightly too big.
     height_offset_m: float = 0.0
 
 
 @dataclass
-class CalibrationConfig:
+class CalibrationConfig: # NEEDS TO BE TUNED WITH TESTING
     """Settings for the anchor self-calibration (calibration/)."""
 
     # Minimum samples that must survive outlier removal in EACH direction of a
@@ -136,8 +122,9 @@ class CalibrationConfig:
 
 
 @dataclass
-class EKFConfig:
-    """Settings for the extended Kalman filter (tracking/ekf.py)."""
+class EKFConfig: # NEEDS TO BE TUNED WITH TESTING
+    """Settings for the extended Kalman filter (tracking/ekf.py).
+    """
 
     # Starting standard deviation of each range measurement, in meters. The
     # adaptive noise learning moves each anchor's value from here.
@@ -221,7 +208,7 @@ class EKFConfig:
 
 
 @dataclass
-class AdaptationConfig:
+class AdaptationConfig: # WILL NEED TUNING, DEAL WITH LAST
     """Settings for the adaptive rules (tracking/adaptation.py).
 
     The three rules can each be switched off with their enable_* flag, e.g. to

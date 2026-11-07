@@ -42,6 +42,7 @@ from tractor.types import PairDistance, CalSample
 # half of normal samples lie within 0.6745 sigma of the median.)
 MAD_TO_SIGMA = 1.4826
 
+# TODO: Fix after knowing true packet contents
 
 def survey_distances(
     samples: Iterable[CalSample], ranging: RangingConfig
@@ -210,8 +211,8 @@ def check_pairs(pairs: list[PairDistance], anchor_ids: tuple[str, ...], cfg: Cal
     """
     reasons: list[str] = []
     # Lookup table of distances that works in both orders: d[("A1","MA")] == d[("MA","A1")].
-    d = {(p.a, p.b): p.distance_m for p in pairs}
-    d.update({(p.b, p.a): p.distance_m for p in pairs})
+    d = {(p.anchorInit, p.anchorReply): p.distance_m for p in pairs}
+    d.update({(p.anchorReply, p.anchorInit): p.distance_m for p in pairs})
 
     missing = [f"{a}<->{b}" for a, b in combinations(anchor_ids, 2) if (a, b) not in d]
     if missing:
@@ -220,7 +221,7 @@ def check_pairs(pairs: list[PairDistance], anchor_ids: tuple[str, ...], cfg: Cal
 
     for p in pairs:
         if p.distance_m <= 0.0:
-            reasons.append(f"{p.a}<->{p.b}: distance {p.distance_m:.2f} m is not positive")
+            reasons.append(f"{p.anchorInit}<->{p.anchorReply}: distance {p.distance_m:.2f} m is not positive")
 
     for a, b, c in combinations(anchor_ids, 3):
         sides = {(a, b): d[(a, b)], (b, c): d[(b, c)], (a, c): d[(a, c)]}

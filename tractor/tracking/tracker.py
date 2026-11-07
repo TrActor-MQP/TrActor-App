@@ -36,7 +36,7 @@ from tractor.types import AnchorLayout, PositionEstimate, RangeRecord
 # Builds a fresh list of rules for each new wearable (rules may keep state,
 # so wearables must not share rule objects).
 RulesFactory = Callable[[], Sequence[AdaptationRule]]
-
+# TODO: Figure out what rules are
 
 def wearable_node_name(address: int) -> str:
     """Name used for a wearable in RangingConfig.antenna_delay_m.
@@ -102,13 +102,16 @@ class Tracker:
         standing at a tape-measured spot and compare each range with the
         true floor distance to each anchor.
         """
+
+        # TODO: Figure out what this is trying to do
+
         ranging = self.config.ranging
-        node = wearable_node_name(record.wearable)
+        curNode = wearable_node_name(record.wearableID)
         ranges = {}
         for entry in record.entries:
-            if entry.anchor not in self.layout.positions:
+            if entry.anchor not in self.layout.relativePositions:
                 continue
-            bias = pair_bias_m(ranging.antenna_delay_m, entry.anchor, node)
+            bias = pair_bias_m(ranging.antenna_delay_m, entry.anchor, curNode)
             d = distance_m(entry.tround1, entry.treply1, entry.timesync, bias)
             if d is not None:  # None = missed reply
                 ranges[entry.anchor] = to_floor_distance(d, ranging.height_offset_m)
@@ -123,13 +126,14 @@ class Tracker:
         Example: last = 65535, now = 1 -> (1 - 65535) % 65536 = 2 frames = 0.2 s.
         Returns 0.0 for a repeat of the same superframe (process() skips it).
         """
-        last = self._last_superframe.get(record.wearable)
+        last = self._last_superframe.get(record.wearableID)
         if last is None:
             return None
-        # Python's % always gives a non-negative result here, which handles the wrap.
         frames = (record.superframe - last) % SUPERFRAME_MODULUS
+        # TODO: Make sure this calculation is correct for us
         return frames * self.config.ekf.superframe_period_s
 
+# TODO: Make sure this is what we want to do
     def process(self, record: RangeRecord) -> Optional[PositionEstimate]:
         """Update the right wearable's filter with one RANGE RECORD.
 
@@ -142,15 +146,16 @@ class Tracker:
             return None  # same superframe twice: a repeated USB message
         # Remember this superframe even if the track can't start yet, so the
         # next record's dt is measured from here.
-        self._last_superframe[record.wearable] = record.superframe
+        self._last_superframe[record.wearableID] = record.superframe
 
         # First record from this wearable: give it its own filter (and its
         # own rule objects, since rules keep per-wearable state).
-        if record.wearable not in self.filters:
+        if record.wearableID not in self.filters:
             rules = list(self.rules_factory()) if self.rules_factory else None
-            self.filters[record.wearable] = AdaptiveEKF(self.layout, self.config, rules, record.wearable)
-        return self.filters[record.wearable].process(self.ranges_from_record(record), dt, record.superframe)
+            self.filters[record.wearableID] = AdaptiveEKF(self.layout, self.config, rules, record.wearableID)
+        return self.filters[record.wearableID].process(self.ranges_from_record(record), dt, record.superframe)
 
+# TODO: Make sure this is what we want to do
     def run(self, records: Iterable[RangeRecord]) -> Iterator[PositionEstimate]:
         """Process a stream of records (from any DataSource), yielding estimates.
 

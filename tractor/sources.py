@@ -40,9 +40,8 @@ from tractor.types import RangeEntry, RangeRecord, CalSample
 class DataSource(Protocol):
     """Anything that can supply raw calibration survey samples or range records.
 
-    This is a ``Protocol`` (structural typing): a class doesn't have to
-    inherit from DataSource, it only needs these two methods with these
-    signatures. ListSource, UsbSource and ReplaySource all follow it.
+    Interface used to define all types of DataSources. Not used directly. Implemented
+    by UsbSource, the main source of measurement data.
     """
 
     def cal_samples(self) -> Iterator[CalSample]:
@@ -116,6 +115,8 @@ class UsbSource:
         A good test: log a few seconds of real traffic, hand-decode one
         frame, and turn it into a unit test for the parser.
     """
+
+    # TODO: Fix after talking to chase
 
     def __init__(self, port: str, baudrate: int = 115200):
         """
@@ -215,4 +216,4 @@ class ReplaySource:
             # originals (tests/test_sources.py checks this).
             entries = tuple(RangeEntry(**e) for e in row["entries"])
             imu = tuple(row["imu_raw"]) if row.get("imu_raw") is not None else None
-            yield RangeRecord(row["superframe"], row["wearable"], entries, imu)
+            yield RangeRecord(row["superframe"], row["wearable"], entries, imu) # type: ignore

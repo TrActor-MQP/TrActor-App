@@ -42,6 +42,7 @@ from tractor.constants import ANCHOR_IDS
 from tractor.sources import DataSource
 from tractor.types import AnchorLayout, CalibrationResult, CalSample
 
+# TODO: Fix after knowing true packet contents
 
 def validate(residuals: dict[tuple[str, str], float], cfg: CalibrationConfig) -> tuple[float, list[str]]:
     """Step 5: does the solved layout agree with what was measured?

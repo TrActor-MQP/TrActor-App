@@ -1,6 +1,8 @@
 # Author: Delia Jasper
 # Updated: 2026-11-03
 
+# TODO: REDO THIS AFTER TALKING WITH TABOR, ALL WRONG
+
 """Adaptive Extended Kalman Filter (EKF) for one wearable.
 
 What the filter tracks (the state):
@@ -399,7 +401,7 @@ class AdaptiveEKF:
         """
         # Keep only anchors we know the position of; fix their order once so
         # ids[i], anchors_xy[i] and z[i] always refer to the same anchor.
-        ids = [a for a in ranges if a in self.layout.positions]
+        ids = [a for a in ranges if a in self.layout.relativePositions]
         anchors_xy = np.array([self.layout.xy(a) for a in ids])
         z = np.array([ranges[a] for a in ids])
 
@@ -471,7 +473,7 @@ class AdaptiveEKF:
                surprised" for reset_after_bad_frames frames in a row,
                restart from a fresh fix.
         """
-        ids = [a for a in ranges if a in self.layout.positions]
+        ids = [a for a in ranges if a in self.layout.relativePositions]
         # Enough anchors heard this frame for a direct position fix?
         can_fix = len(ids) >= self.cfg.min_anchors_to_start
 
@@ -557,9 +559,6 @@ class AdaptiveEKF:
             nis: This frame's NIS (NaN if there was no update).
             reinitialized: True if the track (re)started this frame.
         """
-        px, py, vx, vy = self.x
-        return PositionEstimate(
-            wearable=self.wearable, superframe=superframe, x=px, y=py, vx=vx, vy=vy,
-            cov=self.P, nis=nis, used_anchors=tuple(used), flagged_anchors=tuple(flagged),
-            reinitialized=reinitialized,
-        )
+        # TODO: REDO, MATRIX IS VERY DIFFERENT
+
+        pass

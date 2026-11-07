@@ -1,6 +1,8 @@
 # Author: Delia Jasper
 # Updated: 2026-11-03
 
+# TODO: DEAL WITH THIS LATER IF OTHER THINGS WORK
+
 """Adaptive rules for the EKF: how the filter keeps up with a changing stage.
 
 A plain Kalman filter uses fixed noise numbers: R (how noisy each range is)
