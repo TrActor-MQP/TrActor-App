@@ -1,7 +1,8 @@
 # Author: Delia Jasper
-# Updated: 2026-11-03
+# Updated: 2026-11-11
 
 # TODO: DEAL WITH THIS LATER IF OTHER THINGS WORK
+# leaving AI output for now, not sure if this will be used, if it is itll be rewritten
 
 """Adaptive rules for the EKF: how the filter keeps up with a changing stage.
 
@@ -179,20 +180,7 @@ class NoiseLearning(AdaptationRule):
         self.r_max = cfg.noise_sigma_max_m ** 2
 
     def before_update(self, frame: FrameContext, state: AdaptiveState) -> None:
-        """Blend this frame's evidence into each anchor's R and use it for this update."""
-        if state.warmup_frames_left > 0:
-            return  # still settling after a start; keep the noise levels as they are
-        for i, anchor in enumerate(frame.anchor_ids):
-            # What this ONE frame says R_i is. Can be negative (a lucky small
-            # innovation); the clip below handles that.
-            one_frame_estimate = frame.innovation[i] ** 2 - frame.hph[i]
-            # Rising -> slow factor (careful to distrust), falling -> fast (quick to re-trust).
-            b = self.b_up if one_frame_estimate > state.r_var[anchor] else self.b_down
-            blended = b * state.r_var[anchor] + (1.0 - b) * one_frame_estimate
-            # Keep R between the configured floor and ceiling, and remember it.
-            state.r_var[anchor] = float(np.clip(blended, self.r_min, self.r_max))
-            # Use the freshly learned value for THIS frame's update too.
-            frame.r_frame[i] = state.r_var[anchor]
+        pass
 
 
 class NlosGate(AdaptationRule):
@@ -225,30 +213,10 @@ class NlosGate(AdaptationRule):
     MIN_ANCHORS_AFTER_DROP = 3
 
     def __init__(self, cfg: AdaptationConfig):
-        """Copy the threshold and check gate_mode (raises ValueError if it's not "inflate"/"drop")."""
-        self.chi2 = cfg.gate_chi2
-        if cfg.gate_mode not in ("inflate", "drop"):
-            raise ValueError(f"gate_mode must be 'inflate' or 'drop', not {cfg.gate_mode!r}")
-        self.mode = cfg.gate_mode
+        pass
 
     def before_update(self, frame: FrameContext, state: AdaptiveState) -> None:
-        """Flag each anchor whose reading is too surprising; inflate or drop it."""
-        # Expected spread of each innovation, and how many "spreads^2" off each one is.
-        s = frame.hph + frame.r_frame
-        t = frame.innovation ** 2 / s
-        # Handle the worst readings first, so "drop" removes the most suspicious one.
-        for i in np.argsort(-t):
-            # Skip readings that look normal, or that are already switched off.
-            if t[i] <= self.chi2 or not frame.use[i]:
-                continue
-            frame.flagged.add(frame.anchor_ids[i])
-            if self.mode == "drop" and frame.n_used > self.MIN_ANCHORS_AFTER_DROP:
-                frame.use[i] = False
-            else:
-                # "inflate" mode, or "drop" mode with too few anchors left to drop one.
-                # Want nu^2 / (hph + r_new) == chi2  ->  r_new = nu^2 / chi2 - hph
-                frame.r_frame[i] = max(frame.innovation[i] ** 2 / self.chi2 - frame.hph[i], frame.r_frame[i])
-
+        pass
 
 class MotionAdaptation(AdaptationRule):
     """Scale the process noise Q to how well the motion model is fitting.
@@ -272,20 +240,10 @@ class MotionAdaptation(AdaptationRule):
     """
 
     def __init__(self, cfg: AdaptationConfig):
-        """Copy the window length and the clamp limits for the Q multiplier."""
-        self.window = cfg.motion_window
-        self.lo = cfg.motion_scale_min
-        self.hi = cfg.motion_scale_max
+        pass
 
     def after_update(self, frame: FrameContext, state: AdaptiveState) -> None:
-        """Set state.q_scale (used by the NEXT predict) from recent NIS per anchor."""
-        # Skip during warm-up, when no anchors were used, or if NIS wasn't computed.
-        if state.warmup_frames_left > 0 or frame.n_used == 0 or not np.isfinite(frame.nis):
-            return
-        # NIS per anchor is ~1 when the model fits, whatever the number of anchors.
-        state.nis_history.append(frame.nis / frame.n_used)
-        recent = list(state.nis_history)[-self.window:]
-        state.q_scale = float(np.clip(np.mean(recent), self.lo, self.hi))
+        pass
 
 
 def default_rules(cfg: AdaptationConfig) -> list[AdaptationRule]:

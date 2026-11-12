@@ -1,6 +1,8 @@
 # Author: Delia Jasper
 # Updated: 2026-11-03
 
+# IDK IF ANY OF THIS WILL BE USED
+
 """All tunable numbers for the TrActor desktop app, in one place.
 
 Each section is a dataclass with documented defaults, so the app works with no
