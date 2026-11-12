@@ -55,17 +55,6 @@ class AnchorCalRaw:
     # Init (A3), Reply (A2), treply1, tround1, timesync
     pair6B: tuple[str, str, int, int, int]
 
-
-@dataclass(frozen=True)
-class RangeEntry:
-    """One wearable-to-anchor exchange inside a tracking RANGE RECORD.
-    """
-    anchor: str
-    tround1: int
-    treply1: int
-    timesync: int
-
-
 @dataclass(frozen=True)
 class TrackerReport:
     """Everything one wearable reported in one TDMA message (USB message 0x84).

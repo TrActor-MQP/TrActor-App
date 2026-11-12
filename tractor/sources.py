@@ -19,7 +19,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Iterable, Iterator, Protocol
 
-from tractor.types import RangeEntry, RangeRecord, CalSample
+from tractor.types import AnchorMessage, TrackerReport, AnchorCalRaw
 
 
 class DataSource(Protocol):
@@ -29,7 +29,7 @@ class DataSource(Protocol):
     by UsbSource, the main source of measurement data.
     """
 
-    def cal_samples(self) -> Iterator[CalSample]:
+    def cal_samples(self) -> Iterator[AnchorCalRaw]:
         """Raw anchor-to-anchor exchanges from one calibration survey.
 
         Should yield every CalSample of ONE survey, then stop, so the
@@ -37,7 +37,7 @@ class DataSource(Protocol):
         """
         ...
 
-    def range_records(self) -> Iterator[RangeRecord]:
+    def range_records(self) -> Iterator[TrackerReport]:
         """Raw tracking records, one per wearable per superframe, in time order.
 
         For a live source this never ends on its own (it yields records as
@@ -61,12 +61,6 @@ class UsbSource:
         """
         self.port = port
         self.baudrate = baudrate
-
-    def cal_samples(self) -> Iterator[CalSample]:
-        """Not implemented yet: always raises NotImplementedError."""
-        raise NotImplementedError("USB message layouts for SURVEY RAW (0x82) are not defined yet")
-
-    def range_records(self) -> Iterator[RangeRecord]:
-        """Not implemented yet: always raises NotImplementedError."""
-        raise NotImplementedError("USB message layouts for RANGE RECORD (0x84) are not defined yet")
+    
+    # some implementation of pyserial
 
