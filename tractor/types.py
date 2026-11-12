@@ -8,22 +8,52 @@ from typing import Optional
 
 import numpy as np
 
-# ---------------------------------------------------------------------------
-# Raw input (what arrives over USB-C, before any math)
-# ---------------------------------------------------------------------------
+# BASIC DATA TYPES
 
-# TODO: Fix once i know packet contents for anchor self cal
 @dataclass(frozen=True)
-class CalSample: # need to confirm packet contents with chase for anchor self cal
-    """One anchor-to-anchor ranging exchange collected during calibration
+class AnchorMessage:
+    anchorName: str # MA, A1, A2, A3
+    tround1: int
+    treply1: int
+    timesync: int
 
-    There are six pairs of anchors, each measured in both directions (a->b and b->a)
+@dataclass(frozen=True)
+class WearableAttributes:
+    uniqueID: str
+    accelX: int # axis will likely change
+    accelY: int # axis will likely change
+    gyroZ: int # axis will likely change
+    batteryLevel: int
 
-    TODO: Figure out how many samples produce good outcomes
-    TODO: Figure out hardware ID mapping
-    TODO: Make sure missed replies are dropped
+@dataclass(frozen=True)
+class AnchorCalRaw: 
+    """One MA transmission during calibration ranging. There are six pairs of 
+    anchors, each measured in both directions (a->b and b->a)
     """
-    pass
+    # Init (MA), Reply (A1), treply1, tround1, timesync
+    pair1A: tuple[str, str, int, int, int]
+    # Init (A1), Reply (MA), treply1, tround1, timesync
+    pair1B: tuple[str, str, int, int, int]
+    # Init (MA), Reply (A2), treply1, tround1, timesync
+    pair2A: tuple[str, str, int, int, int]
+    # Init (A2), Reply (MA), treply1, tround1, timesync
+    pair2B: tuple[str, str, int, int, int]
+    # Init (MA), Reply (A3), treply1, tround1, timesync
+    pair3A: tuple[str, str, int, int, int]
+    # Init (A3), Reply (MA), treply1, tround1, timesync
+    pair3B: tuple[str, str, int, int, int]
+    # Init (A1), Reply (A2), treply1, tround1, timesync
+    pair4A: tuple[str, str, int, int, int]
+    # Init (A2), Reply (A1), treply1, tround1, timesync
+    pair4B: tuple[str, str, int, int, int]
+    # Init (A1), Reply (A3), treply1, tround1, timesync
+    pair5A: tuple[str, str, int, int, int]
+    # Init (A3), Reply (A1), treply1, tround1, timesync
+    pair5B: tuple[str, str, int, int, int]
+    # Init (A2), Reply (A3), treply1, tround1, timesync
+    pair6A: tuple[str, str, int, int, int]
+    # Init (A3), Reply (A2), treply1, tround1, timesync
+    pair6B: tuple[str, str, int, int, int]
 
 
 @dataclass(frozen=True)
@@ -37,10 +67,15 @@ class RangeEntry:
 
 
 @dataclass(frozen=True)
-class RangeRecord:
+class TrackerReport:
     """Everything one wearable reported in one TDMA message (USB message 0x84).
     """
-    pass
+    wearableName: str
+    anchors: tuple[AnchorMessage, AnchorMessage, AnchorMessage, AnchorMessage]
+    accel: tuple[int, int , int]
+    gyro: tuple[int, int , int]
+    mag: tuple[int, int , int]
+    battery: int
 
 
 # ---------------------------------------------------------------------------
@@ -49,8 +84,8 @@ class RangeRecord:
 
 
 @dataclass(frozen=True)
-class PairDistance:
-    """The cleaned-up distance between two anchors after averaging the survey.
+class AnchorCalCleaned:
+    """The cleaned-up distance between anchors after averaging the survey.
 
     Attributes:
         anchorInit, anchorReply: The two anchors, always in ANCHOR_IDS order (anchorInit before anchorReply).
@@ -60,25 +95,15 @@ class PairDistance:
         n_rejected: Number of samples thrown out as outliers.
         direction_gap_m: |mean(anchorInit->anchorReply) - mean(anchorReply->anchorInit)|. A large gap usually means
             one direction had a blocked line of sight. NaN if only one direction had any data.
-
-    With 4 anchors there are 6 pairs: MA-A1, MA-A2, MA-A3, A1-A2, A1-A3, A2-A3.
-    Each pair should be measured in both directions (anchorInit starts the exchange, then 
-    anchorReply starts it), and both directions should agree; see calibration/clean.py.
     """
     pass
 
 @dataclass(frozen=True)
-class AnchorLayout:
+class AnchorCoordinates:
     """2D anchor positions in the stage frame, in meters.
 
     ``relativePositions`` maps an anchor ID to its (x, y). After calibration MA is at
-    (0, 0) and A1 is on the +x axis (see calibration/solve.py).
-
-    Can be built by: ``AnchorLayout({"MA": (0, 0), "A1": (15, 0), ...})``,
-    for tests or for a stage where the anchor positions were tape-measured.
-
-    The frame is NOT in corrected coordinates yet: +x points from MA toward
-    A1, whatever direction that is in the room. 
+    (0, 0).
     """
 
     relativePositions: dict[str, tuple[float, float]]
