@@ -11,8 +11,8 @@ import numpy as np
 # BASIC DATA TYPES
 
 @dataclass(frozen=True)
-class AnchorMessage:
-    anchorName: str # MA, A1, A2, A3
+class AnchorMessage: # TODO: figure out what wearableIDs look like
+    anchorName: int # MA, A1, A2, A3
     tround1: int
     treply1: int
     timesync: int
@@ -59,10 +59,11 @@ class AnchorCalRaw:
 class TrackerReport:
     """Everything one wearable reported in one TDMA message (USB message 0x84).
     """
-    wearableName: str
+    wearableName: int
     anchors: tuple[AnchorMessage, AnchorMessage, AnchorMessage, AnchorMessage]
-    accel: tuple[int, int , int]
-    gyro: tuple[int, int , int]
+    accelX: int
+    accelZ: int
+    gyroY: int
     mag: tuple[int, int , int]
     battery: int
 

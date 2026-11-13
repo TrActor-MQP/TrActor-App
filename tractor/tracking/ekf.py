@@ -60,7 +60,7 @@ from tractor.tracking.adaptation import (
     default_rules,
     initial_state,
 )
-from tractor.types import AnchorLayout, PositionEstimate
+from tractor.types import AnchorCoordinates, PositionEstimate
 
 # Ranges closer than this (m) are treated as this, so the Jacobian (which
 # divides by the range) never divides by zero.
@@ -76,15 +76,25 @@ AMBIGUITY_FLOOR_M = 0.01
 # ---------------------------------------------------------------------------
 
 
-def transition_matrix(dt: float) -> None:
-    pass
+def transition_matrix(dt: float) -> np.ndarray:
+    '''
+        The transition matrix A [7x7]
+        [x, y, z, theta, vx, vy, vz]
+    '''
+    A = np.eye(7)
+    # TODO: Create transition matrix and get it checked by Tabor probably
+    return A
 
 
 def process_noise(dt: float, accel_sigma: float) -> None:
+    # Will return Q value for sensor noise
+    # TODO: Is sensor noise only UWB or UWB and IMU
+    # TODO: Do the math
     pass
 
 
 def predicted_ranges(x: np.ndarray, anchors_xy: np.ndarray) -> None:
+    # Will return H
     pass
 
 
@@ -109,10 +119,9 @@ class EKF:
 
     def __init__(
         self,
-        layout: AnchorLayout,
-        config: Optional[TractorConfig] = None,
-        rules: Optional[Sequence[AdaptationRule]] = None,
-        wearable: int = 0,
+        layout: AnchorCoordinates,
+        wearable: str,
+        datain: int # TODO: figure out what data will be passed into the EKF from wearable 
     ):
         """
         Args:
@@ -125,11 +134,16 @@ class EKF:
 
     @property
     def x(self) -> None:
+        # Returns state matrix [7x1]
+        # [x, y, z, theta, vx, vy, vz]
         pass
 
     @property
     def Sigma(self) -> None:
+        # Returns covariance matrix [7x7]
         pass
+
+    
 
     # -- the three steps ---------------------------------------------------
 
