@@ -34,15 +34,32 @@ from __future__ import annotations
 import math
 import tomllib
 from pathlib import Path
+import numpy as np
+import matplotlib.pyplot as plt
+from sklearn import manifold
+from sklearn.datasets import load_digits
+from sklearn.manifold import MDS
 
 from tractor.calibration.clean import check_pairs, estimate_pairs
 from tractor.calibration.solve import solve_layout
 from tractor.config import CalibrationConfig, TractorConfig
 from tractor.constants import ANCHOR_IDS
 from tractor.sources import DataSource
-from tractor.types import AnchorLayout, CalibrationResult, CalSample
+from tractor.types import CalibrationResult, AnchorCalRaw
 
 # TODO: Fix after knowing true packet contents
+
+mds = manifold.MDS(
+    n_components=2,
+    max_iter=300,
+    eps=1e-6,
+    n_init=1,
+    random_state=42,
+    metric=True,
+    n_jobs=1,
+)
+
+# TODO: Figure out how to compute distance matrix
 
 def validate(residuals: dict[tuple[str, str], float], cfg: CalibrationConfig) -> None:
     """Step 5: does the solved layout agree with what was measured?
@@ -51,7 +68,7 @@ def validate(residuals: dict[tuple[str, str], float], cfg: CalibrationConfig) ->
 
 
 def calibrate(
-    samples: list[CalSample] | tuple[CalSample, ...],
+    samples: list[AnchorCalRaw] | tuple[AnchorCalRaw, ...],
     config: TractorConfig | None = None,
     anchor_ids: tuple[str, ...] = ANCHOR_IDS,
 ) -> None:
@@ -66,7 +83,7 @@ def calibrate_from_source(source: DataSource, config: TractorConfig | None = Non
     pass
 
 
-def save_layout(layout: AnchorLayout, path: str | Path) -> None:
+def save_layout() -> None:
     """Write anchor positions to a TOML file, e.g.
     """
     pass

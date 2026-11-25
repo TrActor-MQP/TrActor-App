@@ -3,30 +3,14 @@
 
 # TODO: REDO THIS AFTER TALKING WITH TABOR, ALL WRONG
 
-"""Adaptive Extended Kalman Filter (EKF) for one wearable.
+"""Extended Kalman Filter (EKF) for one wearable.
 
 The state the wearable must track:
-    x = [px, py, pz, theta vx, vy, vz]   position (m) and velocity (m/s) on the stage floor
-
-Adaptive error correction will be added if EKF works and I can get it to work.
-
-filterpy's ExtendedKalmanFilter will be utilized
-
-One frame, end to end (AdaptiveEKF.process):
-
-    first frame / long gap?  -- yes -> NLOS-checked position fix -> start()
-            | no
-    predict(dt)                 move the state forward with constant velocity
-            |
-    update(ranges)              innovations -> adaptive rules -> Kalman update
-            |
-    stuck for 10+ frames?    -- yes -> restart from a fresh fix
-            |
-    PositionEstimate
+    x = [x, y, theta, vx, vy, ax, ay, yaw]   
 
 Kalman filter refresher (what each matrix means here):
     x  (4x1)  state [px, py, vx, vy]
-    P  (4x4)  uncertainty of x (covariance)
+    Sigma  (4x4)  uncertainty of x (covariance)
     F  (4x4)  how x moves forward in dt (transition_matrix)
     Q  (4x4)  uncertainty ADDED by each predict, i.e. unknown accelerations
               (process_noise)
@@ -78,10 +62,10 @@ AMBIGUITY_FLOOR_M = 0.01
 
 def transition_matrix(dt: float) -> np.ndarray:
     '''
-        The transition matrix A [7x7]
+        The transition matrix A [5x1]
         [x, y, z, theta, vx, vy, vz]
     '''
-    A = np.eye(7)
+    A = np.eye(5,1)
     # TODO: Create transition matrix and get it checked by Tabor probably
     return A
 

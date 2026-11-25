@@ -26,6 +26,7 @@ class usbScripts():
 
     def readWearableLocation(self) -> TrackerReport:
         # TODO: add a condition to make it wait for the whole message to be loaded into the buffer
+        # TODO: remap bytes to account for common header
         rawMessage = self.ser.read_all()
 
         wearableID = rawMessage[0]
