@@ -13,13 +13,9 @@ The calibration and tracking code never talk to USB directly. They ask a
 """
 
 from __future__ import annotations
+from typing import Iterator, Protocol
 
-import json
-from dataclasses import asdict
-from pathlib import Path
-from typing import Iterable, Iterator, Protocol
-
-from tractor.types import AnchorMessage, TrackerReport, AnchorCalRaw
+from tractor.types import TrackerReport, AnchorCalRaw
 
 
 class DataSource(Protocol):
@@ -32,7 +28,7 @@ class DataSource(Protocol):
     def cal_samples(self) -> Iterator[AnchorCalRaw]:
         """Raw anchor-to-anchor exchanges from one calibration survey.
 
-        Should yield every CalSample of ONE survey, then stop, so the
+        Should yield every AnchorCalRaw of ONE survey, then stop, so the
         caller can collect them all with ``list(...)`` and calibrate.
         """
         ...
@@ -47,6 +43,7 @@ class DataSource(Protocol):
 
 # This part talks to the firmware, likely individual methods for handling each packet type,
 # saving each entry into a log of either calibration samples or range records.
+# TODO: USB IMPLEMENTATION SHOULD GO HERE
 class UsbSource:
     # TODO: Fix after talking to chase
     def __init__(self, port: str, baudrate: int = 115200):

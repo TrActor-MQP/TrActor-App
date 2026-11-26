@@ -45,7 +45,7 @@ from tractor.calibration.solve import solve_layout
 from tractor.config import CalibrationConfig, TractorConfig
 from tractor.constants import ANCHOR_IDS
 from tractor.sources import DataSource
-from tractor.types import CalibrationResult, AnchorCalRaw
+from tractor.types import AnchorCalRaw, CalibrationResult, AnchorCalCleaned, AnchorCoordinates
 
 # TODO: Fix after knowing true packet contents
 
@@ -83,7 +83,7 @@ def calibrate_from_source(source: DataSource, config: TractorConfig | None = Non
     pass
 
 
-def save_layout() -> None:
+def save_layout(layout: AnchorCoordinates, path: str | Path) -> None:
     """Write anchor positions to a TOML file, e.g.
     """
     pass

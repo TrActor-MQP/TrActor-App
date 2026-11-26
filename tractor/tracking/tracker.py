@@ -28,13 +28,9 @@ from typing import Callable, Iterable, Iterator, Optional, Sequence
 
 from tractor.config import TractorConfig
 from tractor.constants import SUPERFRAME_MODULUS
-from tractor.tracking.adaptation import AdaptationRule
 from tractor.tracking.ekf import EKF
-from tractor.types import AnchorLayout, PositionEstimate, RangeRecord
+from tractor.types import AnchorCoordinates, PositionEstimate, TrackerReport
 
-# Builds a fresh list of rules for each new wearable (rules may keep state,
-# so wearables must not share rule objects).
-RulesFactory = Callable[[], Sequence[AdaptationRule]]
 # TODO: Figure out what rules are
 
 def wearable_node_name(address: int) -> str:
@@ -60,9 +56,8 @@ class Tracker:
 
     def __init__(
         self,
-        layout: AnchorLayout,
+        layout: AnchorCoordinates,
         config: Optional[TractorConfig] = None,
-        rules_factory: Optional[RulesFactory] = None,
     ):
         """
         Args:
@@ -73,12 +68,11 @@ class Tracker:
         """
         self.layout = layout
         self.config = config or TractorConfig()
-        self.rules_factory = rules_factory
         self.filters: dict[int, EKF] = {}
         # Last superframe number seen per wearable, used to compute dt.
         self._last_superframe: dict[int, int] = {}
 
-    def ranges_from_record(self, record: RangeRecord) -> None:
+    def ranges_from_record(self, record: TrackerReport) -> None:
         """Raw entries -> {anchor_id: floor distance (m)}; missed replies are left out.
 
         For each entry: subtract the anchor + wearable antenna delays
@@ -94,7 +88,7 @@ class Tracker:
         """
         pass
 
-    def _dt(self, record: RangeRecord) -> None:
+    def _dt(self, record: TrackerReport) -> None:
         """Seconds since this wearable's previous record (None for its first).
 
         The superframe number is 16 bits and wraps, so the difference is taken
@@ -106,7 +100,7 @@ class Tracker:
         pass
 
 # TODO: Make sure this is what we want to do
-    def process(self, record: RangeRecord) -> None:
+    def process(self, record: TrackerReport) -> None:
         """Update the right wearable's filter with one RANGE RECORD.
 
         Returns:
@@ -116,7 +110,7 @@ class Tracker:
         pass
 
 # TODO: Make sure this is what we want to do
-    def run(self, records: Iterable[RangeRecord]) -> None:
+    def run(self, records: Iterable[TrackerReport]) -> None:
         """Process a stream of records (from any DataSource), yielding estimates.
 
         Records that give no estimate (duplicates, a track that can't start

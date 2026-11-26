@@ -104,8 +104,9 @@ class EKF:
     def __init__(
         self,
         layout: AnchorCoordinates,
-        wearable: str,
-        datain: int # TODO: figure out what data will be passed into the EKF from wearable 
+        config: Optional[TractorConfig] = None,
+        rules: Optional[Sequence[AdaptationRule]] = None,
+        wearable: int = 0,
     ):
         """
         Args:
