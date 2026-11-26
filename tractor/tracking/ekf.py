@@ -60,7 +60,7 @@ from tractor.tracking.adaptation import (
     default_rules,
     initial_state,
 )
-from tractor.types import AnchorLayout, PositionEstimate
+from tractor.types import AnchorCoordinates, PositionEstimate
 
 # Ranges closer than this (m) are treated as this, so the Jacobian (which
 # divides by the range) never divides by zero.
@@ -109,7 +109,7 @@ class EKF:
 
     def __init__(
         self,
-        layout: AnchorLayout,
+        layout: AnchorCoordinates,
         config: Optional[TractorConfig] = None,
         rules: Optional[Sequence[AdaptationRule]] = None,
         wearable: int = 0,
