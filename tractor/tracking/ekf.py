@@ -6,23 +6,7 @@
 """Adaptive Extended Kalman Filter (EKF) for one wearable.
 
 The state the wearable must track:
-    x = [px, py, pz, theta vx, vy, vz]   position (m) and velocity (m/s) on the stage floor
-
-Adaptive error correction will be added if EKF works and I can get it to work.
-
-filterpy's ExtendedKalmanFilter will be utilized
-
-One frame, end to end (AdaptiveEKF.process):
-
-    first frame / long gap?  -- yes -> NLOS-checked position fix -> start()
-            | no
-    predict(dt)                 move the state forward with constant velocity
-            |
-    update(ranges)              innovations -> adaptive rules -> Kalman update
-            |
-    stuck for 10+ frames?    -- yes -> restart from a fresh fix
-            |
-    PositionEstimate
+    x = [x, y, theta, vx, vy, ax. ay, yaw]
 
 Kalman filter refresher (what each matrix means here):
     x  (4x1)  state [px, py, vx, vy]
@@ -50,7 +34,7 @@ from __future__ import annotations
 from typing import Optional, Sequence
 
 import numpy as np
-from filterpy.kalman import ExtendedKalmanFilter
+import sympy as sp
 
 from tractor.config import TractorConfig
 from tractor.tracking.adaptation import (
@@ -60,68 +44,97 @@ from tractor.tracking.adaptation import (
     default_rules,
     initial_state,
 )
-from tractor.types import AnchorLayout, PositionEstimate
-
-# Ranges closer than this (m) are treated as this, so the Jacobian (which
-# divides by the range) never divides by zero.
-MIN_RANGE_M = 1e-3
-
-# Added to the ambiguity test in nlos_checked_fix, so two subsets that both
-# agree to within noise (a few mm apart) never count as a "clear winner".
-AMBIGUITY_FLOOR_M = 0.01
+from tractor.types import PositionEstimate
 
 
 # ---------------------------------------------------------------------------
 # Models
 # ---------------------------------------------------------------------------
 
+# --- State vector x ---
+x, y, theta, vx, vy, ax, ay, w = sp.symbols("x y theta vx vy ax ay yaw")
+x_sym = sp.Matrix([x, y, theta, vx, vy, ax, ay, w])
+STATE_NAMES = ["x", "y", "theta", "vx", "vy", "ax", "ay", "yaw"]
+ANGLE_IDX = [2]            # states to wrap to [-pi, pi]
 
-def transition_matrix(dt: float) -> None:
-    pass
+dt = sp.Symbol("dt", positive=True)
+
+# --- Process model x_{k+1} = f(x_k, u_k, dt) ---
+c, s = sp.cos(theta), sp.sin(theta)
+awx = c * ax - s * ay
+awy = s * ax + c * ay
+f_sym = sp.Matrix([
+    x + vx * dt + awx * dt**2 / 2,
+    y + vy * dt + awy * dt**2 / 2,
+    theta + (w * dt),
+    vx + awx * dt,
+    vy + awy * dt,
+    ax,
+    ay,
+    w
+])
+
+# TODO: DEFINE BIASES AFTER HARDWARE TESTING (average readings while stationary)
+BIAS_AX = 0.0      # m/s^2
+BIAS_AY = 0.0      # m/s^2
+BIAS_YAW = 0.0     # rad/s
+xa, ya = sp.symbols("x_a y_a")
+
+h_imu_sym = sp.Matrix([
+    ax,
+    ay,
+    w  # gyro
+])
+
+uwb_params = [xa, ya] # do i need to care about height
+h_uwb_sym = sp.Matrix([
+    [sp.sqrt((x - xa)**2 + (y - ya)**2)]
+])
 
 
-def process_noise(dt: float, accel_sigma: float) -> None:
-    pass
+# =============================================================================
+# JACOBIANS (symbolic) -> NUMPY FUNCTIONS
+# =============================================================================
+_xargs, _pargs = list(x_sym), list(uwb_params) # type: ignore
 
+F_sym = f_sym.jacobian(_xargs)                          # state model  (8 x 8)
+H_imu_sym = h_imu_sym.jacobian(_xargs)
+H_uwb_sym = h_uwb_sym.jacobian(_xargs)
 
-def predicted_ranges(x: np.ndarray, anchors_xy: np.ndarray) -> None:
-    pass
+_f = sp.lambdify((_xargs, dt), f_sym, "numpy")
+_G = sp.lambdify((_xargs, dt), F_sym, "numpy")
+_h_imu = sp.lambdify((_xargs, _pargs), h_imu_sym, "numpy")
+_H_imu = sp.lambdify((_xargs, _pargs), H_imu_sym, "numpy")
+_h_uwb = sp.lambdify((_xargs, uwb_params), h_uwb_sym, "numpy")
+_H_uwb = sp.lambdify((_xargs, uwb_params), H_uwb_sym, "numpy")
 
+def f_fn(state, d):   return np.asarray(_f(state, d), dtype=float).reshape(-1)
+def G_fn(state, d):   return np.asarray(_G(state, d), dtype=float)
+def h_imu_fn(state, p):   return np.asarray(_h_imu(state, p), dtype=float).reshape(-1)
+def H_imu_fn(state, p):   return np.asarray(_H_imu(state, p), dtype=float)
+def h_uwb_fn(state, p):   return np.asarray(_h_uwb(state, p), dtype=float).reshape(-1)
+def H_uwb_fn(state, p):   return np.asarray(_H_uwb(state, p), dtype=float)
 
-def range_jacobian(x: np.ndarray, anchors_xy: np.ndarray) -> None:
-    pass
+def wrap(a):
+    return (a + np.pi) % (2 * np.pi) - np.pi
 
+def numerical_jacobian(current, state, eps=1e-6):
+    """Central differences - used to verify the symbolic Jacobians."""
+    y0 = current(state)
+    J = np.zeros((y0.size, state.size))
+    for i in range(state.size):
+        e = np.zeros_like(state); e[i] = eps
+        J[:, i] = (current(state + e) - current(state - e)) / (2 * eps)
+    return J
 
-def multilaterate(anchors_xy: np.ndarray, ranges: np.ndarray, iterations: int = 10) -> None:
-    pass
-
-
-def nlos_checked_fix(anchors_xy: np.ndarray, ranges: np.ndarray, threshold_m: float, ambiguity_ratio: float = 2.0) -> None:
-    pass
-
-
-# ---------------------------------------------------------------------------
-# The filter
-# ---------------------------------------------------------------------------
-
-
+# =============================================================================
+# 3. EKF
+# =============================================================================
 class EKF:
-
-    def __init__(
-        self,
-        layout: AnchorLayout,
-        config: Optional[TractorConfig] = None,
-        rules: Optional[Sequence[AdaptationRule]] = None,
-        wearable: int = 0,
-    ):
-        """
-        Args:
-            layout: Calibrated anchor positions.
-            config: App configuration (defaults if None).
-            rules: Adaptive rules to run each frame. None = the ones enabled in
-                config.adaptation; pass [NoAdaptation()] for a plain EKF.
-            wearable: Wearable address, copied into each PositionEstimate.
-        """
+    def __init__(self, x0, P0):
+        self.x = np.asarray(x0, dtype=float).copy() # type: ignore
+        self.P = np.asarray(P0, dtype=float).copy()
+        self.n = self.x.size
 
     @property
     def x(self) -> None:
