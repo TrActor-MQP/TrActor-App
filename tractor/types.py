@@ -99,7 +99,6 @@ class AnchorCoordinates:
     ``relativePositions`` maps an anchor ID to its (x, y). After calibration MA is at
     (0, 0).
     """
-
     relativePositions: dict[str, tuple[float, float]]
 
     @property
