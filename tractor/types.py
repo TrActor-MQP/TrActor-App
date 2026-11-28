@@ -26,45 +26,22 @@ class WearableAttributes:
     batteryLevel: int
 
 @dataclass(frozen=True)
-class AnchorCalRaw: 
-    """One MA transmission during calibration ranging. There are six pairs of 
-    anchors, each measured in both directions (a->b and b->a)
-    """
-    # Init (MA), Reply (A1), tround1, treply1, timesync
-    pair1A: tuple[str, str, float, float, float]
-    # Init (A1), Reply (MA), tround1, treply1, timesync
-    pair1B: tuple[str, str, float, float, float]
-    # Init (MA), Reply (A2), tround1, treply1, timesync
-    pair2A: tuple[str, str, float, float, float]
-    # Init (A2), Reply (MA), tround1, treply1, timesync
-    pair2B: tuple[str, str, float, float, float]
-    # Init (MA), Reply (A3),tround1, treply1, timesync
-    pair3A: tuple[str, str, float, float, float]
-    # Init (A3), Reply (MA),tround1, treply1, timesync
-    pair3B: tuple[str, str, float, float, float]
-    # Init (A1), Reply (A2),tround1, treply1, timesync
-    pair4A: tuple[str, str, float, float, float]
-    # Init (A2), Reply (A1),tround1, treply1, timesync
-    pair4B: tuple[str, str, float, float, float]
-    # Init (A1), Reply (A3),tround1, treply1, timesync
-    pair5A: tuple[str, str, float, float, float]
-    # Init (A3), Reply (A1),tround1, treply1, timesync
-    pair5B: tuple[str, str, float, float, float]
-    # Init (A2), Reply (A3),tround1, treply1, timesync
-    pair6A: tuple[str, str, float, float, float]
-    # Init (A3), Reply (A2),tround1, treply1, timesync
-    pair6B: tuple[str, str, float, float, float]
+class AnchorCalRaw:
+    initAnchor: int
+    anchor1: AnchorMessage
+    anchor2: AnchorMessage
+    anchor3: AnchorMessage
+
 
 @dataclass(frozen=True)
 class TrackerReport:
     """Everything one wearable reported in one TDMA message (USB message 0x84).
     """
-    superframe: int # TODO: check with Chase that this changes, the goal is to keep time
+    #superframe: int # TODO: check with Chase that this changes, the goal is to keep time
     wearableName: int
     anchors: tuple[AnchorMessage, AnchorMessage, AnchorMessage, AnchorMessage]
-    accel: tuple[float, float, float]
-    gyro: tuple[float, float, float]
-    mag: tuple[float, float, float]
+    imu: tuple[int, int,int] # accel accel gyro
+    mag: tuple[int, int, int]
     battery: int
 
 
