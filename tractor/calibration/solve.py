@@ -39,11 +39,11 @@ import numpy as np
 from scipy.optimize import least_squares
 
 from tractor.config import CalibrationConfig
-from tractor.types import AnchorLayout, PairDistance
+from tractor.types import AnchorCoordinates, AnchorCalCleaned
 
 # TODO: Fix after knowing true packet contents
 
-def distance_matrix(pairs: list[PairDistance], anchor_ids: tuple[str, ...]) -> None:
+def distance_matrix(pairs: list[AnchorCalCleaned], anchor_ids: tuple[str, ...]) -> None:
     """Build the symmetric n x n matrix of measured distances (m), zero diagonal.
 
     Row/column i is anchor_ids[i]. D[i, j] = D[j, i] = distance between them.
@@ -116,7 +116,7 @@ def align(X: np.ndarray, winding: str = "ccw") -> None:
     pass
 
 
-def refine(X0: np.ndarray, pairs: list[PairDistance], anchor_ids: tuple[str, ...]) -> None:
+def refine(X0: np.ndarray, pairs: list[AnchorCalCleaned], anchor_ids: tuple[str, ...]) -> None:
     """Robust least-squares refinement of an aligned layout (step 3b).
 
     Only the free coordinates are solved for: MA stays at (0, 0) and A1 at
@@ -145,7 +145,7 @@ def refine(X0: np.ndarray, pairs: list[PairDistance], anchor_ids: tuple[str, ...
 
 
 def solve_layout(
-    pairs: list[PairDistance], anchor_ids: tuple[str, ...], cfg: CalibrationConfig
+    pairs: list[AnchorCalCleaned], anchor_ids: tuple[str, ...], cfg: CalibrationConfig
 ) -> None:
     """Steps 3 + 4: from six pair distances to anchor positions.
 

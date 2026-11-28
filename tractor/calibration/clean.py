@@ -33,12 +33,12 @@ from typing import Iterable
 import numpy as np
 
 from tractor.config import CalibrationConfig, RangingConfig
-from tractor.types import PairDistance, CalSample
+from tractor.types import AnchorCalRaw, CalibrationResult, AnchorCalCleaned, AnchorCoordinates
 
 # TODO: Fix after knowing true packet contents
 
 def survey_distances(
-    samples: Iterable[CalSample], ranging: RangingConfig) -> None:
+    samples: Iterable[AnchorCalRaw], ranging: RangingConfig) -> None:
     """Convert raw survey samples into distances, grouped by direction.
     """
     
@@ -52,7 +52,7 @@ def robust_average(values: list[float], k: float, sigma_floor: float) -> None:
 
 
 def estimate_pairs(
-    samples: Iterable[CalSample],
+    samples: Iterable[AnchorCalRaw],
     anchor_ids: tuple[str, ...],
     ranging: RangingConfig,
     cfg: CalibrationConfig,
@@ -62,7 +62,7 @@ def estimate_pairs(
     pass
 
 
-def check_pairs(pairs: list[PairDistance], anchor_ids: tuple[str, ...], cfg: CalibrationConfig) -> None:
+def check_pairs(pairs: list[AnchorCalCleaned], anchor_ids: tuple[str, ...], cfg: CalibrationConfig) -> None:
     """Step 2: can these six distances describe a real layout?
     """
     pass

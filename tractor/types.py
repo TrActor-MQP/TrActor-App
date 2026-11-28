@@ -3,8 +3,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from typing import Optional
+from dataclasses import dataclass
 
 import numpy as np
 
@@ -13,16 +12,17 @@ import numpy as np
 @dataclass(frozen=True)
 class AnchorMessage:
     anchorName: str # MA, A1, A2, A3
-    tround1: int
-    treply1: int
-    timesync: int
+    tround1: float
+    treply1: float
+    timesync: float
 
+# may not be needed
 @dataclass(frozen=True)
 class WearableAttributes:
     uniqueID: str
-    accelX: int # axis will likely change
-    accelY: int # axis will likely change
-    gyroZ: int # axis will likely change
+    accelX: float # axis will likely change
+    accelY: float # axis will likely change
+    gyroZ: float # axis will likely change
     batteryLevel: int
 
 @dataclass(frozen=True)
@@ -30,40 +30,41 @@ class AnchorCalRaw:
     """One MA transmission during calibration ranging. There are six pairs of 
     anchors, each measured in both directions (a->b and b->a)
     """
-    # Init (MA), Reply (A1), treply1, tround1, timesync
-    pair1A: tuple[str, str, int, int, int]
-    # Init (A1), Reply (MA), treply1, tround1, timesync
-    pair1B: tuple[str, str, int, int, int]
-    # Init (MA), Reply (A2), treply1, tround1, timesync
-    pair2A: tuple[str, str, int, int, int]
-    # Init (A2), Reply (MA), treply1, tround1, timesync
-    pair2B: tuple[str, str, int, int, int]
-    # Init (MA), Reply (A3), treply1, tround1, timesync
-    pair3A: tuple[str, str, int, int, int]
-    # Init (A3), Reply (MA), treply1, tround1, timesync
-    pair3B: tuple[str, str, int, int, int]
-    # Init (A1), Reply (A2), treply1, tround1, timesync
-    pair4A: tuple[str, str, int, int, int]
-    # Init (A2), Reply (A1), treply1, tround1, timesync
-    pair4B: tuple[str, str, int, int, int]
-    # Init (A1), Reply (A3), treply1, tround1, timesync
-    pair5A: tuple[str, str, int, int, int]
-    # Init (A3), Reply (A1), treply1, tround1, timesync
-    pair5B: tuple[str, str, int, int, int]
-    # Init (A2), Reply (A3), treply1, tround1, timesync
-    pair6A: tuple[str, str, int, int, int]
-    # Init (A3), Reply (A2), treply1, tround1, timesync
-    pair6B: tuple[str, str, int, int, int]
+    # Init (MA), Reply (A1), tround1, treply1, timesync
+    pair1A: tuple[str, str, float, float, float]
+    # Init (A1), Reply (MA), tround1, treply1, timesync
+    pair1B: tuple[str, str, float, float, float]
+    # Init (MA), Reply (A2), tround1, treply1, timesync
+    pair2A: tuple[str, str, float, float, float]
+    # Init (A2), Reply (MA), tround1, treply1, timesync
+    pair2B: tuple[str, str, float, float, float]
+    # Init (MA), Reply (A3),tround1, treply1, timesync
+    pair3A: tuple[str, str, float, float, float]
+    # Init (A3), Reply (MA),tround1, treply1, timesync
+    pair3B: tuple[str, str, float, float, float]
+    # Init (A1), Reply (A2),tround1, treply1, timesync
+    pair4A: tuple[str, str, float, float, float]
+    # Init (A2), Reply (A1),tround1, treply1, timesync
+    pair4B: tuple[str, str, float, float, float]
+    # Init (A1), Reply (A3),tround1, treply1, timesync
+    pair5A: tuple[str, str, float, float, float]
+    # Init (A3), Reply (A1),tround1, treply1, timesync
+    pair5B: tuple[str, str, float, float, float]
+    # Init (A2), Reply (A3),tround1, treply1, timesync
+    pair6A: tuple[str, str, float, float, float]
+    # Init (A3), Reply (A2),tround1, treply1, timesync
+    pair6B: tuple[str, str, float, float, float]
 
 @dataclass(frozen=True)
 class TrackerReport:
     """Everything one wearable reported in one TDMA message (USB message 0x84).
     """
+    superframe: int # TODO: check with Chase that this changes, the goal is to keep time
     wearableName: str
     anchors: tuple[AnchorMessage, AnchorMessage, AnchorMessage, AnchorMessage]
-    accel: tuple[int, int , int]
-    gyro: tuple[int, int , int]
-    mag: tuple[int, int , int]
+    accel: tuple[float, float, float]
+    gyro: tuple[float, float, float]
+    mag: tuple[float, float, float]
     battery: int
 
 
@@ -74,10 +75,10 @@ class TrackerReport:
 
 @dataclass(frozen=True)
 class AnchorCalCleaned:
-    """The cleaned-up distance between anchors after averaging the survey.
+    """The cleaned-up distance between anchors after averaging the survey. Should return 6 distances.
+    These distances have been averaged fully. The are the final Eucliedean distances, not coordinates.
 
     Attributes:
-        anchorInit, anchorReply: The two anchors, always in ANCHOR_IDS order (anchorInit before anchorReply).
         distance_m: Robust average of all kept samples, both directions, in meters.
         stdev_m: Standard deviation of the kept samples, in meters.
         n_used: Number of samples kept after outlier removal.
@@ -85,11 +86,15 @@ class AnchorCalCleaned:
         direction_gap_m: |mean(anchorInit->anchorReply) - mean(anchorReply->anchorInit)|. A large gap usually means
             one direction had a blocked line of sight. NaN if only one direction had any data.
     """
-    pass
+    distnace_m: float
+    stdev_m: int
+    n_used: int
+    n_rejected: int
+    direction_gap_m: int
 
 @dataclass(frozen=True)
 class AnchorCoordinates:
-    """2D anchor positions in the stage frame, in meters.
+    """2D anchor positions 
 
     ``relativePositions`` maps an anchor ID to its (x, y). After calibration MA is at
     (0, 0).
@@ -114,8 +119,10 @@ class AnchorCoordinates:
 class CalibrationResult: #this likely just needs to get redone
     """Outcome of one anchor-calibration run.
     """
-    pass
-
+    finished: bool 
+    coords: AnchorCoordinates | None  
+    pairDistances: AnchorCalCleaned 
+    warnings: list[str]
 
 # ---------------------------------------------------------------------------
 # Tracking results
@@ -126,5 +133,11 @@ class CalibrationResult: #this likely just needs to get redone
 class PositionEstimate:
     """The filter's estimate for one wearable after one superframe.
     """
-
-    pass
+    wearable: str 
+    superframe: int 
+    x: float 
+    y: float 
+    theta: float
+    anchors_used: tuple[str, ...] 
+    restarted: bool 
+    

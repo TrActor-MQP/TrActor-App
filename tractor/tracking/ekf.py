@@ -44,7 +44,15 @@ from tractor.tracking.adaptation import (
     default_rules,
     initial_state,
 )
-from tractor.types import PositionEstimate
+from tractor.types import AnchorCoordinates, PositionEstimate
+
+# Ranges closer than this (m) are treated as this, so the Jacobian (which
+# divides by the range) never divides by zero.
+MIN_RANGE_M = 1e-3
+
+# Added to the ambiguity test in nlos_checked_fix, so two subsets that both
+# agree to within noise (a few mm apart) never count as a "clear winner".
+AMBIGUITY_FLOOR_M = 0.01
 
 
 # ---------------------------------------------------------------------------
@@ -135,6 +143,7 @@ class EKF:
         self.x = np.asarray(x0, dtype=float).copy() # type: ignore
         self.P = np.asarray(P0, dtype=float).copy()
         self.n = self.x.size
+        layout: AnchorCoordinates
 
     @property
     def x(self) -> None:
