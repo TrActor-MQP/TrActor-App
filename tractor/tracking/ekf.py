@@ -32,13 +32,15 @@ from __future__ import annotations
 import numpy as np
 import sympy as sp
 
-from tractor.config import TractorConfig
-
+from tractor.config import EKFConfig
 from tractor.types import AnchorCoordinates
 
 # Ranges closer than this (m) are skipped, so the Jacobian (which
 # divides by the range) never divides by zero.
 MIN_RANGE_M = 1e-3
+
+# Every tunable number (Q, R, IMU biases, NLOS threshold, gap / reset limits)
+# lives in tractor.config.EKFConfig and is passed to EKF(..., cfg).
 
 # ---------------------------------------------------------------------------
 # Models
@@ -67,13 +69,12 @@ f_sym = sp.Matrix([
     w
 ])
 
-# TODO: DEFINE BIASES AFTER HARDWARE TESTING (average readings while stationary)
-BIAS_AX = 0.0      # m/s^2
-BIAS_AY = 0.0      # m/s^2
-BIAS_W = 0.0     # rad/s
 xa, ya = sp.symbols("x_a y_a")
 
-h_imu_sym = sp.Matrix([ax + BIAS_AX, ay + BIAS_AY, w + BIAS_W])
+# IMU model WITHOUT bias: the constant biases (EKFConfig.imu_bias_*) are added
+# numerically in EKF.update_imu, so changing them in config.toml needs no
+# re-lambdify, and the Jacobian is unaffected (a constant has zero derivative).
+h_imu_sym = sp.Matrix([ax, ay, w])
 
 uwb_params = [xa, ya] # do i need to care about height
 h_uwb_sym = sp.Matrix([
@@ -111,16 +112,27 @@ def wrap(a):
 # 3. EKF
 # =============================================================================
 class EKF:
-    def __init__(self, x0, sigma0, anchors: AnchorCoordinates):
+    def __init__(self, x0, sigma0, anchors: AnchorCoordinates, cfg: EKFConfig | None = None):
+        self.cfg = cfg or EKFConfig()
         self._x = np.asarray(x0, dtype=float).copy() # type: ignore
         self._sigma = np.asarray(sigma0, dtype=float).copy()
+        self._sigma0 = self._sigma.copy()   # restored on every (re)start
         self.n = self._x.size
         self.anchors = anchors
-        # PLACEHOLDERS
-        # TODO: GIVE REAL VALUES TO NOISE MATRICES
-        self.Q     = np.diag([1e-6, 1e-6, 1e-6, 1e-4, 1e-4, 1e-2, 1e-2, 1e-3])
-        self.R_imu = np.diag([0.05**2, 0.05**2, 0.005**2]) # accel, accel, gyro (from datasheet later)
-        self.r_uwb = 0.10 # meters, from a static test later
+        # TODO: Noise / bias from config (PLACEHOLDER defaults until hardware-tuned).
+        self.Q     = np.diag(np.asarray(self.cfg.q_diag, dtype=float))  # per superframe_period_s
+        self.R_imu = np.diag([self.cfg.imu_accel_sigma_mps2**2,
+                              self.cfg.imu_accel_sigma_mps2**2,
+                              self.cfg.imu_gyro_sigma_rps**2])
+        self.imu_bias = np.array([self.cfg.imu_bias_ax_mps2,
+                                  self.cfg.imu_bias_ay_mps2,
+                                  self.cfg.imu_bias_w_rps])
+        self.r_uwb = self.cfg.range_sigma_m
+
+        self.started = False
+        self.rejected: list[str] = []
+        self._bad_frames = 0
+        self.restarts = 0
 
     @property
     def x(self):     
@@ -130,6 +142,25 @@ class EKF:
     def sigma(self): 
         return self._sigma
 
+    @property
+    def position(self):
+        return self._x[0], self._x[1]           # tag (x, y), meters
+
+    @property
+    def yaw(self):
+        return self._x[2]
+
+    def start(self, ranges: dict[str, float], theta0: float = 0.0) -> None:
+            """(Re)initialize: position from trilateration, everything else zero."""
+            fix = self.trilaterate(ranges, self.anchors, self.cfg.min_anchors_to_start)
+            if fix is None:                  # fewer than 3 anchors, try again next frame
+                return
+            self._x = np.array([fix[0], fix[1], theta0, 0, 0, 0, 0, 0], dtype=float)
+            # Reset the uncertainty too: after a gap or a lost track the old
+            # (small) covariance would make the filter ignore the new data.
+            self._sigma = self._sigma0.copy()
+            self._bad_frames = 0
+            self.started = True
 
     # -- Filtering Steps ---------------------------------------------------
 
@@ -137,7 +168,7 @@ class EKF:
         F = F_fn(self._x, dt)                      
         self._x = f_fn(self._x, dt)
         self._x[ANGLE_IDX] = wrap(self._x[ANGLE_IDX])
-        self._sigma = F @ self._sigma @ F.T + self.Q    
+        self._sigma = F @ self._sigma @ F.T + self.Q * (dt / self.cfg.superframe_period_s)
 
     def _correct(self, z, h, H, R):
         y = z - h # innovation
@@ -148,21 +179,71 @@ class EKF:
         self._sigma = (np.eye(self.n) - K @ H) @ self._sigma # update uncertainty
 
     def update_imu(self, imu): # [ax, ay, gyro_z]
-        self._correct(np.asarray(imu, float), h_imu_fn(self._x), H_imu_fn(self._x), self.R_imu)
+        h = h_imu_fn(self._x) + self.imu_bias
+        self._correct(np.asarray(imu, float), h, H_imu_fn(self._x), self.R_imu)
 
     def update(self, ranges: dict[str, float]) -> None:
-        ids = [i for i in ranges
-            if i in self.anchors.relativePositions
-            and h_uwb_fn(self._x, self.anchors.xy(i))[0] > MIN_RANGE_M]
-        if not ids:
+        z, h, H = [], [], []
+        self.rejected = []
+        for i, r in ranges.items():
+            if i not in self.anchors.relativePositions:
+                continue
+            p = self.anchors.xy(i)
+            expected = h_uwb_fn(self._x, p)[0]          # distance the filter expects
+            if expected < MIN_RANGE_M:
+                continue
+            if abs(r - expected) > self.cfg.nlos_threshold_m:    # too far off -> NLoS, skip it
+                self.rejected.append(i)
+                continue
+            z.append(r); h.append(expected); H.append(H_uwb_fn(self._x, p))
+        if not z:
             return
-        z = np.array([ranges[i] for i in ids])
-        h = np.array([h_uwb_fn(self._x, self.anchors.xy(i))[0] for i in ids])
-        H = np.vstack([H_uwb_fn(self._x, self.anchors.xy(i)) for i in ids])
-        self._correct(z, h, H, np.eye(len(ids)) * self.r_uwb**2)
+        self._correct(np.array(z), np.array(h), np.vstack(H), np.eye(len(z)) * self.r_uwb**2)
 
-    def process(self, imu, dt, ranges=None):
+
+    def process(self, imu, dt: float, ranges=None):
+        """One superframe. imu=None skips the IMU update (UWB-only mode).
+        dt is only read once the filter has started, so the first record may pass None."""
+        # A NaN/inf range (e.g. a missed reply) would corrupt the state forever.
+        ranges = {i: r for i, r in (ranges or {}).items() if np.isfinite(r)}
+        # Too long since the last record -> the old state is stale, start over.
+        if self.started and dt > self.cfg.max_gap_s:
+            self.started = False
+            self.restarts += 1
+        if not self.started:
+            if ranges:
+                self.start(ranges)
+            return
         self.predict(dt)
-        self.update_imu(imu)
+        if imu is not None:
+            self.update_imu(imu)
         if ranges:
             self.update(ranges)
+            # lost? (almost every range rejected for several frames) -> start over
+            accepted = len(ranges) - len(self.rejected)
+            self._bad_frames = self._bad_frames + 1 if accepted < 2 else 0
+            if self._bad_frames >= self.cfg.reset_after_bad_frames:
+                self.restarts += 1
+                self.start(ranges, theta0=self._x[2])   # keep heading, UWB can't measure it
+
+    def trilaterate(self, ranges: dict[str, float], anchors: AnchorCoordinates,
+                    min_anchors: int = 3, iters: int = 5):
+        """2D tag position from >= min_anchors (>= 3) floor distances. Returns np.array([x, y]) or None."""
+        ids = [i for i in ranges if i in anchors.relativePositions]
+        if len(ids) < max(3, min_anchors):
+            return None
+        A = np.array([anchors.xy(i) for i in ids])
+        r = np.array([ranges[i] for i in ids])
+
+        # 1. Closed form: subtract the first anchor's circle from the others -> linear system
+        M = 2 * (A[1:] - A[0])
+        b = (r[0]**2 - r[1:]**2) + (A[1:]**2).sum(1) - (A[0]**2).sum()
+        p = np.linalg.lstsq(M, b, rcond=None)[0]
+
+        # 2. Refine against the actual ranges (Gauss-Newton)
+        for _ in range(iters):
+            diff = p - A
+            pred = np.maximum(np.linalg.norm(diff, axis=1), MIN_RANGE_M)
+            J = diff / pred[:, None]
+            p = p + np.linalg.lstsq(J, r - pred, rcond=None)[0]
+        return p

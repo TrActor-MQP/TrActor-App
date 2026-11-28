@@ -1,0 +1,16 @@
+# Tape-measured anchor positions (meters) for EKF hardware tests.
+# Used by scripts/hw_test.py instead of self-calibration, so calibration
+# errors don't mix into the tracking results.
+#
+# Convention (same as calibration): MA is the origin, A1 lies on the +x axis
+# (y = 0), and A2 / A3 have y > 0. Measure floor distances from the point
+# directly below each anchor's antenna.
+# When looking at hardware:
+# run python scripts/hw_test.py static --port COM5 --truth 4.0 3.0 --seconds 30
+# REPLACE THESE EXAMPLE VALUES with your measurements.
+
+[anchors]
+MA = [0.0, 0.0]
+A1 = [10.0, 0.0]
+A2 = [10.0, 8.0]
+A3 = [0.0, 8.0]

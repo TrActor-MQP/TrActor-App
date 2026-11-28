@@ -18,7 +18,6 @@ Sections and which code reads them:
     [ranging]      RangingConfig      -> twr.py via calibration/clean.py and tracking/tracker.py
     [calibration]  CalibrationConfig  -> calibration/clean.py, solve.py, calibrate.py
     [ekf]          EKFConfig          -> tracking/ekf.py, tracking/tracker.py
-    [adaptation]   AdaptationConfig   -> tracking/adaptation.py
 
 The values most likely to need changing for the REAL setup (marked
 ``HARDWARE CHECK`` below): ``antenna_delay_m``, ``height_offset_m``,
@@ -128,8 +127,7 @@ class EKFConfig: # NEEDS TO BE TUNED WITH TESTING
     """Settings for the extended Kalman filter (tracking/ekf.py).
     """
 
-    # Starting standard deviation of each range measurement, in meters. The
-    # adaptive noise learning moves each anchor's value from here.
+    # Standard deviation of each range measurement, in meters.
     # Deliberately a bit pessimistic: the simulator uses 3 cm noise.
     # HARDWARE CHECK: once real boards range, measure the standard deviation
     # of ~200 ranges at a fixed distance with clear line of sight. Setting
@@ -138,7 +136,7 @@ class EKFConfig: # NEEDS TO BE TUNED WITH TESTING
 
     # Random-acceleration strength of the constant-velocity motion model, in
     # m/s^2. Roughly "how hard can an actor speed up or turn". Walking actors
-    # rarely exceed ~1-2 m/s^2. The motion-adaptation rule scales this.
+    # rarely exceed ~1-2 m/s^2.
     accel_sigma_mps2: float = 1.5
 
     # Uncertainty given to a brand-new track's position and velocity.
@@ -201,72 +199,39 @@ class EKFConfig: # NEEDS TO BE TUNED WITH TESTING
     start_nlos_ambiguity_ratio: float = 2.0
 
     # Warm-up after a (re)start, in frames (10 = 1 s at 10 Hz). Right after a
-    # start the position uncertainty is still large, which makes the noise
-    # learning think every anchor is quieter than it is, so it un-learns the
-    # blocked anchor within ~0.5 s and the wrong-position lock-in comes back.
-    # During warm-up: the anchor dropped by the NLOS check stays out, and the
-    # noise learning and motion adaptation pause.
+    # start the position uncertainty is still large. During warm-up the
+    # anchor dropped by the NLOS check stays out.
     start_warmup_frames: int = 10
 
+    # Feed the IMU (accel x/y, gyro z) into the filter. Keep OFF until the IMU
+    # biases (imu_bias_*) and noise (imu_*_sigma) below are measured on hardware: in
+    # simulation, uncalibrated IMU data made tracking 3-8x worse than UWB-only
+    # (UWB-only held ~3 cm). Turn on with `use_imu = true` in config.toml.
+    use_imu: bool = False
 
-@dataclass
-class AdaptationConfig: # WILL NEED TUNING, DEAL WITH LAST
-    """Settings for the adaptive rules (tracking/adaptation.py).
+    # --- Filter noise / bias (moved here from ekf.py placeholders) ----------
+    # Process noise Q diagonal, one variance per state
+    # [x, y, theta, vx, vy, ax, ay, w], per ONE superframe_period_s.
+    # ekf.predict() scales it by dt / superframe_period_s, so dropped
+    # superframes add the right amount. PLACEHOLDER: tune with hardware logs.
+    q_diag: list[float] = field(
+        default_factory=lambda: [1e-6, 1e-6, 1e-6, 1e-4, 1e-4, 1e-2, 1e-2, 1e-3]
+    )
 
-    The three rules can each be switched off with their enable_* flag, e.g. to
-    compare against a plain EKF on a recorded rehearsal. With all three off
-    the filter is a plain EKF with fixed R and Q.
-    """
+    # IMU measurement noise (standard deviations) -> R_imu diagonal.
+    # HARDWARE CHECK: measure with `scripts/hw_test.py imu-still`.
+    imu_accel_sigma_mps2: float = 0.05
+    imu_gyro_sigma_rps: float = 0.005
 
-    # --- Per-anchor noise learning ---------------------------------------
-    # Learns how noisy each anchor's ranges currently are (R per anchor).
-    enable_noise_learning: bool = True
-    # Forgetting factors: how much of the old noise estimate to keep each frame.
-    # A factor b "remembers" roughly the last 1/(1-b) frames. Two factors are
-    # used because distrusting and re-trusting should not be equally slow:
-    #   up   (noise rising):  0.95 -> ~20 frames (~2 s) to learn an anchor
-    #                         became unreliable, so one spike can't do it.
-    #   down (noise falling): 0.80 -> ~5 frames (~0.5 s) to trust it again once
-    #                         the path clears. With one shared 0.97, a cleared
-    #                         anchor stayed distrusted for ~15 s, and a blockage
-    #                         moving between anchors gave 45 cm errors in
-    #                         simulation (scripts/run_sim_tracking.py,
-    #                         "rotating blockage"); with 0.95 / 0.80 it's ~7 cm.
-    noise_forgetting_up: float = 0.95
-    noise_forgetting_down: float = 0.80
-    # Bounds on each anchor's learned range standard deviation, in meters.
-    # The floor stops the filter becoming overconfident; the ceiling stops one
-    # anchor being ignored forever.
-    # HARDWARE CHECK: the floor should be about the real line-of-sight noise
-    # of the boards (3 cm matches the simulator). If real boards are noisier,
-    # raise it; if it's far below the real noise, the filter gets jumpy.
-    noise_sigma_min_m: float = 0.03
-    noise_sigma_max_m: float = 1.0
+    # Constant IMU biases, added to the predicted IMU reading (h_imu).
+    # HARDWARE CHECK: mean of `hw_test.py imu-still` with the wearable flat.
+    imu_bias_ax_mps2: float = 0.0
+    imu_bias_ay_mps2: float = 0.0
+    imu_bias_w_rps: float = 0.0
 
-    # --- Blocked-signal (NLOS) gate ---------------------------------------
-    # Catches single readings in one frame that are much further off than
-    # expected (e.g. an actor suddenly steps in front of an anchor).
-    enable_nlos_gate: bool = True
-    # Chi-square threshold for one range (1 degree of freedom). 6.63 is the
-    # 99 % point: a healthy reading exceeds it only 1 time in 100.
-    gate_chi2: float = 6.63
-    # "inflate": keep the reading but trust it less (safe default).
-    # "drop": skip it this frame.
-    gate_mode: str = "inflate"
-
-    # --- Motion adaptation -------------------------------------------------
-    # Raises the process noise Q when the actor's motion stops matching the
-    # constant-velocity model (starting, stopping, turning).
-    enable_motion_adaptation: bool = True
-    # Number of recent frames averaged to decide whether the motion model fits.
-    # Short (0.5 s), so the filter loosens up quickly when an actor sets off.
-    motion_window: int = 5
-    # Limits on how far the process noise may be scaled down / up. The floor
-    # is 1.0 (only ever RAISE Q): letting Q shrink while an actor stood still
-    # made the filter slow to follow them when they started walking again
-    # (stop-and-go 95th percentile went from 9 cm to 15 cm in simulation).
-    motion_scale_min: float = 1.0
-    motion_scale_max: float = 10.0
+    # A range further than this (m) from what the filter expects is treated
+    # as blocked (NLOS) and skipped for that frame.
+    nlos_threshold_m: float = 0.9
 
 
 @dataclass
@@ -281,7 +246,6 @@ class TractorConfig:
     ranging: RangingConfig = field(default_factory=RangingConfig)
     calibration: CalibrationConfig = field(default_factory=CalibrationConfig)
     ekf: EKFConfig = field(default_factory=EKFConfig)
-    adaptation: AdaptationConfig = field(default_factory=AdaptationConfig)
 
 
 def _fill(section: Any, values: dict[str, Any], where: str) -> None:
@@ -296,10 +260,8 @@ def _fill(section: Any, values: dict[str, Any], where: str) -> None:
         where: Dotted name of the section, only used in error messages.
 
     Raises:
-        ValueError: If ``values`` contains a key the dataclass doesn't have.
-
-    Note: values are NOT type-checked. ``range_sigma_m = "0.1"`` (a string)
-    in the TOML would be accepted here and fail later inside the math.
+        ValueError: If ``values`` contains a key the dataclass doesn't have,
+            or a value of the wrong type (checked against the default's type).
     """
     # Every field name the dataclass defines, e.g. {"range_sigma_m": Field(...), ...}.
     known = {f.name: f for f in fields(section)}
@@ -311,33 +273,84 @@ def _fill(section: Any, values: dict[str, Any], where: str) -> None:
             # A nested section: recurse into it instead of replacing it.
             _fill(current, value, f"{where}.{key}")
         else:
-            # A plain value (number, string, bool, or a dict like
+            # A plain value (number, string, bool, list, or a dict like
             # antenna_delay_m): replace the default wholesale.
-            setattr(section, key, value)
+            setattr(section, key, _check_type(current, value, f"{where}.{key}"))
+
+
+def _check_type(default: Any, value: Any, where: str) -> Any:
+    """Return ``value`` if it has the same type as ``default``, else raise.
+
+    ``1`` is accepted (and converted) where a float is expected, because
+    TOML writes ``range_sigma_m = 1`` as an int. bool is NOT accepted as a
+    number even though Python treats it as one.
+    """
+    expected = type(default)
+    if expected is float and isinstance(value, int) and not isinstance(value, bool):
+        return float(value)
+    if isinstance(value, bool) != (expected is bool) or not isinstance(value, expected):
+        raise ValueError(
+            f"Config '{where}': expected {expected.__name__}, got "
+            f"{type(value).__name__} ({value!r})"
+        )
+    return value
+
+
+def validate_config(config: TractorConfig) -> None:
+    """Check values that are the right type but make no sense.
+
+    Raises:
+        ValueError: listing EVERY problem found, so one run shows them all.
+    """
+    problems: list[str] = []
+
+    def need(ok: bool, msg: str) -> None:
+        if not ok:
+            problems.append(msg)
+
+    r, c, e = config.ranging, config.calibration, config.ekf
+    need(r.height_offset_m >= 0, "ranging.height_offset_m must be >= 0")
+    need(all(isinstance(v, (int, float)) and not isinstance(v, bool)
+             for v in r.antenna_delay_m.values()),
+         "ranging.antenna_delay_m values must be numbers (meters)")
+
+    need(c.winding in ("ccw", "cw"), f"calibration.winding must be 'ccw' or 'cw', got {c.winding!r}")
+    need(c.min_samples_per_direction >= 1, "calibration.min_samples_per_direction must be >= 1")
+
+    for name in ("range_sigma_m", "accel_sigma_mps2", "init_pos_sigma_m", "init_vel_sigma_mps",
+                 "superframe_period_s", "max_gap_s", "imu_accel_sigma_mps2",
+                 "imu_gyro_sigma_rps", "nlos_threshold_m"):
+        need(getattr(e, name) > 0, f"ekf.{name} must be > 0")
+    need(e.min_anchors_to_start >= 3, "ekf.min_anchors_to_start must be >= 3 (2D fix)")
+    need(e.reset_after_bad_frames >= 1, "ekf.reset_after_bad_frames must be >= 1")
+    need(len(e.q_diag) == 8 and all(isinstance(q, (int, float)) and q >= 0 for q in e.q_diag),
+         "ekf.q_diag must be 8 non-negative numbers [x, y, theta, vx, vy, ax, ay, w]")
+
+    if problems:
+        raise ValueError("Invalid config:\n  " + "\n  ".join(problems))
 
 
 def load_config(path: Optional[str | Path] = None) -> TractorConfig:
     """Load the app configuration.
 
     Args:
-        path: TOML file to read. If None or the file doesn't exist, every
-            setting keeps its default.
+        path: TOML file to read. If None, every setting keeps its default.
 
     Returns:
         A TractorConfig with defaults overridden by the file's values.
 
     Raises:
-        ValueError: Unknown [section] or key in the file.
+        FileNotFoundError: ``path`` was given but doesn't exist (relative paths
+            are relative to the current working directory, not to this file).
+        ValueError: Unknown [section] or key, wrong type, or a value that
+            fails ``validate_config``.
         tomllib.TOMLDecodeError: The file is not valid TOML.
-
-    Careful: a MISSING file is not an error, it silently gives all
-    defaults. If you edit config.toml and nothing changes, check the path
-    you passed (relative paths are relative to the current working directory,
-    not to this file).
     """
     config = TractorConfig()
-    if path is None or not Path(path).exists():
+    if path is None:
         return config
+    if not Path(path).exists():
+        raise FileNotFoundError(f"Config file not found: {Path(path).resolve()}")
     # tomllib needs the file opened in binary mode ("rb").
     with open(path, "rb") as f:
         data = tomllib.load(f)
@@ -346,4 +359,5 @@ def load_config(path: Optional[str | Path] = None) -> TractorConfig:
         if not hasattr(config, section_name):
             raise ValueError(f"Unknown config section '[{section_name}]'")
         _fill(getattr(config, section_name), values, section_name)
+    validate_config(config)
     return config

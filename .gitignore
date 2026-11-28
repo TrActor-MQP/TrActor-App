@@ -5,6 +5,7 @@ env/
 ENV/
 
 docs/
+logs/
 
 # Python caches
 __pycache__/

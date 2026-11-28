@@ -18,7 +18,7 @@ There are two phases at every startup:
        ("the survey") so the app can work out where they are standing. The
        result is an ``AnchorLayout`` (2D positions in meters).
     2. Tracking (``tractor.tracking``): each wearable ranges to every anchor
-       once per 100 ms superframe; an adaptive Extended Kalman Filter turns
+       once per 100 ms superframe; an Extended Kalman Filter turns
        those ranges into a smoothed position + velocity per wearable.
 
 Data flow
@@ -35,11 +35,12 @@ Package map:
     constants.py    fixed physical / protocol numbers (speed of light, tick size, ...)
     types.py        data containers passed between stages
     config.py       every tunable number, plus the config.toml loader
+    startup.py      load_tracker(config.toml, anchors.toml) -> ready Tracker
     sources.py      where raw data comes from (USB-C, simulator, saved log)
     twr.py          raw DW3000 times -> distance
     sim.py          simulated stage for testing without hardware
     calibration/    anchor self-calibration
-    tracking/       adaptive EKF, one per wearable
+    tracking/       EKF, one per wearable
 
 Checking against the real hardware
 ----------------------------------

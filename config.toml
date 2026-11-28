@@ -18,9 +18,15 @@ winding = "ccw"   # MA -> A1 -> A2 -> A3 counter-clockwise seen from above
 range_sigma_m = 0.10
 accel_sigma_mps2 = 1.5
 superframe_period_s = 0.1
-
-[adaptation]
-enable_noise_learning = true
-enable_nlos_gate = true
-enable_motion_adaptation = true
-gate_mode = "inflate"
+use_imu = false   # UWB-only until IMU biases / R_imu are measured
+# nlos_threshold_m = 0.9        # range this far (m) from expected -> skipped
+# max_gap_s = 1.0               # no data this long -> restart from a fresh fix
+# reset_after_bad_frames = 10   # frames with < 2 accepted ranges before restart
+# Process noise per superframe: [x, y, theta, vx, vy, ax, ay, w]
+# q_diag = [1e-6, 1e-6, 1e-6, 1e-4, 1e-4, 1e-2, 1e-2, 1e-3]
+# IMU noise / bias (measure with: python scripts/hw_test.py imu-still ...)
+# imu_accel_sigma_mps2 = 0.05
+# imu_gyro_sigma_rps = 0.005
+# imu_bias_ax_mps2 = 0.0
+# imu_bias_ay_mps2 = 0.0
+# imu_bias_w_rps = 0.0

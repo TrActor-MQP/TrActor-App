@@ -27,7 +27,7 @@ Every startup runs two phases:
    The anchors range to each other ("the survey") so the app can work out where they are standing. The result is an `AnchorLayout` (2D positions in meters).
 
 2. **Tracking** (`tractor.tracking`)
-   Each wearable ranges to every anchor once per 100 ms superframe. An adaptive Extended Kalman Filter turns those ranges into a smoothed position + velocity per wearable.
+   Each wearable ranges to every anchor once per 100 ms superframe. An Extended Kalman Filter turns those ranges into a smoothed position + velocity per wearable.
 
 ## Data flow
 
@@ -55,7 +55,7 @@ flowchart TD
 | [`twr.py`](tractor/twr.py) | Raw DW3000 times → distance |
 | [`sim.py`](tractor/sim.py) | Simulated stage for testing without hardware |
 | [`calibration/`](tractor/calibration/) | Anchor self-calibration |
-| [`tracking/`](tractor/tracking/) | Adaptive EKF, one per wearable |
+| [`tracking/`](tractor/tracking/) | EKF, one per wearable |
 
 ## Calibration (`tractor.calibration`)
 
@@ -82,17 +82,14 @@ load_layout(path)
 
 ## Tracking (`tractor.tracking`)
 
-Real-time tracking: an Adaptive EKF per wearable. Most callers only need `Tracker`.
+Real-time tracking: an EKF per wearable. Most callers only need `Tracker`.
 
 **Files:**
 
 | File | Purpose |
 | ---- | ------- |
 | [`tracker.py`](tractor/tracking/tracker.py) | `Tracker`: raw range records in, `PositionEstimate`s out. Keeps one filter per wearable and works out `dt`. |
-| [`ekf.py`](tractor/tracking/ekf.py) | `AdaptiveEKF`: the Kalman filter for **one** wearable (motion model, range model, start / restart logic) |
-| [`adaptation.py`](tractor/tracking/adaptation.py) | The adaptive rules the EKF runs every frame (noise learning, NLOS gate, motion adaptation) |
-
-**Public names** (re-exported from `tractor.tracking`): `Tracker`, `AdaptiveEKF`, `AdaptationRule`, `NoiseLearning`, `NlosGate`, `MotionAdaptation`, `NoAdaptation`, `default_rules`.
+| [`ekf.py`](tractor/tracking/ekf.py) | `EKF`: the Kalman filter for **one** wearable (motion model, range model, start / restart logic) |
 
 **Typical use:**
 
@@ -102,12 +99,6 @@ for record in source.range_records():
     estimate = tracker.process(record)   # None until the track can start
     if estimate is not None:
         draw(estimate.wearable, estimate.x, estimate.y)
-```
-
-**To compare against a plain (non-adaptive) EKF:**
-
-```python
-Tracker(layout, config, rules_factory=lambda: [NoAdaptation()])
 ```
 
 ## Checking against the real hardware

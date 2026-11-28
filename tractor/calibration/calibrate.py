@@ -66,13 +66,62 @@ def calibrate_from_source(source: DataSource, config: TractorConfig | None = Non
     pass
 
 
+# Anchor positions further than this (m) from the frame convention
+# (MA at the origin, A1 on the +x axis) are rejected by load_layout.
+_FRAME_TOL_M = 1e-6
+
+
 def save_layout(layout: AnchorCoordinates, path: str | Path) -> None:
-    """Write anchor positions to a TOML file, e.g.
+    """Write anchor positions to a TOML file, e.g.::
+
+        [anchors]
+        MA = [0.0, 0.0]
+        A1 = [10.0, 0.0]
+        ...
+
+    Same format as the hand-written ``anchors_measured.toml``, so either
+    can be fed to ``load_layout``. Overwrites ``path``.
     """
-    pass
+    lines = ["# Anchor positions in meters (MA at origin, A1 on +x).", "[anchors]"]
+    for anchor_id, (x, y) in layout.relativePositions.items():
+        lines.append(f"{anchor_id} = [{float(x)!r}, {float(y)!r}]")
+    Path(path).write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def load_layout(path: str | Path) -> None:
-    """Read anchor positions written by ``save_layout``.
+def load_layout(path: str | Path, anchor_ids: tuple[str, ...] = ANCHOR_IDS) -> AnchorCoordinates:
+    """Read anchor positions written by ``save_layout`` (or tape-measured by hand).
+
+    The result is ordered like ``anchor_ids`` regardless of the order in the
+    file, because ``AnchorCoordinates.ids`` follows insertion order.
+
+    Raises:
+        FileNotFoundError: ``path`` doesn't exist.
+        ValueError: No [anchors] table, a missing / unknown anchor, a position
+            that isn't two numbers, or the frame convention broken (MA must be
+            at (0, 0) and A1 must have y = 0).
     """
-    pass
+    with open(path, "rb") as f:
+        data = tomllib.load(f)
+    table = data.get("anchors")
+    if not isinstance(table, dict):
+        raise ValueError(f"{path}: missing [anchors] table")
+
+    missing = [a for a in anchor_ids if a not in table]
+    unknown = [a for a in table if a not in anchor_ids]
+    if missing or unknown:
+        raise ValueError(f"{path}: missing anchors {missing}, unknown anchors {unknown}")
+
+    positions: dict[str, tuple[float, float]] = {}
+    for anchor_id in anchor_ids:
+        v = table[anchor_id]
+        if (not isinstance(v, list) or len(v) != 2
+                or not all(isinstance(c, (int, float)) and not isinstance(c, bool) for c in v)):
+            raise ValueError(f"{path}: {anchor_id} must be [x, y] in meters, got {v!r}")
+        positions[anchor_id] = (float(v[0]), float(v[1]))
+
+    origin, x_axis = anchor_ids[0], anchor_ids[1]
+    if math.hypot(*positions[origin]) > _FRAME_TOL_M:
+        raise ValueError(f"{path}: {origin} must be at [0.0, 0.0], got {list(positions[origin])}")
+    if abs(positions[x_axis][1]) > _FRAME_TOL_M:
+        raise ValueError(f"{path}: {x_axis} must lie on the x axis (y = 0), got {list(positions[x_axis])}")
+    return AnchorCoordinates(positions)

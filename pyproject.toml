@@ -9,12 +9,13 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "tractor"
 version = "0.1.0"
-description = "TrActor desktop app: UWB anchor calibration and adaptive-EKF actor tracking"
+description = "TrActor desktop app: UWB anchor calibration and EKF actor tracking"
 requires-python = ">=3.12"
 dependencies = [
     "numpy>=1.26",
     "scipy>=1.11",
     "filterpy>=1.4",
+    "sympy>=1.12",
 ]
 
 [project.optional-dependencies]

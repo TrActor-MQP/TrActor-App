@@ -13,9 +13,13 @@ The calibration and tracking code never talk to USB directly. They ask a
 """
 
 from __future__ import annotations
-from typing import Iterator, Protocol
 
-from tractor.types import TrackerReport, AnchorCalRaw
+import dataclasses
+import json
+from pathlib import Path
+from typing import Iterable, Iterator, Protocol
+
+from tractor.types import AnchorCalRaw, AnchorMessage, TrackerReport
 
 
 class DataSource(Protocol):
@@ -60,4 +64,56 @@ class UsbSource:
         self.baudrate = baudrate
     
     # some implementation of pyserial
+
+
+# ---------------------------------------------------------------------------
+# Record / replay: save every hardware session so it can be re-run offline
+# with different noise values, biases or use_imu.
+# ---------------------------------------------------------------------------
+
+def save_records(records: Iterable[TrackerReport], path: str | Path) -> Iterator[TrackerReport]:
+    """Write each record to ``path`` as one JSON line while passing it through.
+
+    Wrap a live stream so it is logged as it is used::
+
+        for est in tracker.run(save_records(usb.range_records(), "logs/run1.jsonl")):
+            ...
+
+    Each line is flushed, so a crash or Ctrl+C keeps everything up to that point.
+    """
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        for record in records:
+            f.write(json.dumps(dataclasses.asdict(record)) + "\n")
+            f.flush()
+            yield record
+
+
+def _report_from_dict(d: dict) -> TrackerReport:
+    return TrackerReport(
+        superframe=d["superframe"],
+        wearableName=d["wearableName"],
+        anchors=tuple(AnchorMessage(**a) for a in d["anchors"]),  # type: ignore[arg-type]
+        accel=tuple(d["accel"]),  # type: ignore[arg-type]
+        gyro=tuple(d["gyro"]),  # type: ignore[arg-type]
+        mag=tuple(d["mag"]),  # type: ignore[arg-type]
+        battery=d["battery"],
+    )
+
+
+class LogSource:
+    """A DataSource that replays a JSONL file written by ``save_records``."""
+
+    def __init__(self, path: str | Path):
+        self.path = Path(path)
+
+    def range_records(self) -> Iterator[TrackerReport]:
+        with open(self.path, encoding="utf-8") as f:
+            for line in f:
+                if line.strip():
+                    yield _report_from_dict(json.loads(line))
+
+    def cal_samples(self) -> Iterator[AnchorCalRaw]:
+        return iter(())  # tracking logs only
 
