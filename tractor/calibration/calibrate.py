@@ -1,70 +1,542 @@
 # Author: Delia Jasper
-# Updated: 2026-11-03
+# Updated: 2026-12-01
 
-"""Anchor self-calibration: the whole pipeline in one call.
+"""Anchor self-calibration: the whole pipeline in one file.
 
-    raw survey samples
-        -> clean.estimate_pairs   (1) meters, outliers removed, six averages
-        -> clean.check_pairs      (2) every pair present, triangles possible
-        -> solve.solve_layout     (3) MDS guess + robust least squares
-                                  (4) MA at origin, A1 on +x, mirror fixed
-        -> validate (below)       (5) solved layout reproduces the measurements?
-    -> CalibrationResult (ok + layout, or the reasons it failed)
+    DataSource.cal_samples()                      raw survey (AnchorCalRaw)
+        -> survey_distances   (0) convert every exchange to meters (twr.py),
+                                  grouped by direction (a->b and b->a)
+        -> save_survey            optional: store raw + converted data to JSON
+        -> estimate_pairs     (1) remove outliers, one clean distance per pair
+        -> check_pairs        (2) every pair present, triangle rules hold
+        -> solve_layout       (3) MDS guess + robust least squares
+                              (4) MA at origin, A1 on +x, mirror fixed
+        -> validate           (5) solved layout reproduces the measurements?
+    -> CalibrationResult (finished + coords, or the reasons it failed)
+        -> save_layout            store anchor positions to TOML for tracking
 
-On failure the app should show ``reasons`` to the user and offer to re-run
-the survey (Code Planning: "trigger user to re-run if needed").
+On failure the app should show ``result.reasons`` to the user and offer to
+re-run the survey.
 
-The anchor layout is saved to and loaded from a small TOML file so tracking
-can start from the last good calibration.
+Why both directions are measured: in a survey every anchor takes a turn as
+initiator, so each pair is ranged twice (a->b timed by a's clock, b->a timed
+by b's). On a clear path both read the same. If something stands closer to
+one anchor, or a reflection is picked up in only one direction, they differ,
+which is the direction-gap warning.
 
-What the result means physically: the solved layout is in a frame where MA
-is (0, 0) and A1 is on the +x axis, in meters. It is only as good as the
-survey: if an anchor is moved (or knocked) after calibration, every tracked
-position near it will be off until calibration is re-run.
+MDS (step 3a): given all pairwise distances, classical multidimensional
+scaling finds point positions in closed form (one eigen-decomposition, no
+starting guess). Exact for perfect distances, a good start for noisy ones.
+Robust least squares (3b) then refines it, trusting low-noise pairs more and
+limiting how much one bad pair can pull the answer ("soft L1" loss).
 
-HARDWARE CHECK: after the first real calibration, tape-measure at least one
-or two anchor-to-anchor distances (e.g. MA-A1 and the diagonal MA-A2) and
-compare with ``result.pairs``. They should agree within a few cm. A constant
-offset on every pair points to antenna delay; a percentage error points to
-the tick unit or the clock correction (see twr.py).
+Frame (step 4): distances can't say where the layout sits, which way it faces
+or whether it's mirrored, so by convention MA is (0, 0), A1 is on +x, and the
+mirror image is chosen so MA -> A1 -> A2 -> A3 runs per ``winding``.
+
+Counting unknowns: 4 anchors x 2 coords = 8, minus 3 fixed by the convention
+= 5 unknowns against 6 measured distances. That one spare measurement is what
+lets ``validate`` detect a bad pair at all.
+
+The result is only as good as the survey: if an anchor is moved after
+calibration, every tracked position near it is off until calibration is re-run.
+
+HARDWARE CHECKS:
+  * On the first real survey, print ``survey_summary(...)``. Expect a tight
+    cluster (a few cm) per direction. Two clusters for one direction usually
+    means a reflection is sometimes picked up instead of the direct path.
+  * Tape-measure one or two anchor-to-anchor distances (e.g. MA-A1 and the
+    diagonal MA-A2) and compare with ``result.pairDistances``. A constant
+    offset on every pair points to antenna delay; a percentage error points to
+    the tick unit or the clock correction (see twr.py).
+  * If the layout comes out mirrored (stage left/right swapped), change
+    ``winding`` in config.toml, not the code.
 """
 
 from __future__ import annotations
 
+import dataclasses
+import json
 import math
 import tomllib
+from collections import defaultdict
+from datetime import datetime, timezone
+from itertools import combinations
 from pathlib import Path
+from typing import Iterable
 
-from tractor.calibration.clean import check_pairs, estimate_pairs
-from tractor.calibration.solve import solve_layout
-from tractor.config import CalibrationConfig, TractorConfig
+import numpy as np
+from scipy.optimize import least_squares
+
+from tractor.config import CalibrationConfig, RangingConfig, TractorConfig
 from tractor.constants import ANCHOR_IDS
 from tractor.sources import DataSource
-from tractor.types import AnchorCalRaw, CalibrationResult, AnchorCalCleaned, AnchorCoordinates
+from tractor.twr import cal_exchanges, message_distance_m
+from tractor.types import AnchorCalCleaned, AnchorCalRaw, AnchorCoordinates, CalibrationResult
 
-# TODO: Fix after knowing true packet contents
+# Directed pair (initiator, responder) -> list of distances in meters.
+DirectedDistances = dict[tuple[str, str], list[float]]
 
-def validate(residuals: dict[tuple[str, str], float], cfg: CalibrationConfig) -> None:
-    """Step 5: does the solved layout agree with what was measured?
+# MAD -> standard deviation for normally distributed noise.
+_MAD_TO_SIGMA = 1.4826
+
+
+# ---------------------------------------------------------------------------
+# Step 0: raw survey -> meters
+# ---------------------------------------------------------------------------
+
+
+def survey_distances(
+    samples: Iterable[AnchorCalRaw],
+    ranging: RangingConfig,
+    anchor_ids: tuple[str, ...] = ANCHOR_IDS,
+) -> DirectedDistances:
+    """Convert raw survey samples into distances (m), grouped by direction.
+
+    Each exchange's pair antenna delay (initiator + responder, from config) is
+    subtracted. No height correction: the survey assumes all anchor antennas
+    are at the same height. Missed replies and exchanges naming an anchor
+    outside ``anchor_ids`` are skipped.
     """
-    pass
+    delays = ranging.antenna_delay_m
+    out: DirectedDistances = defaultdict(list)
+    for raw in samples:
+        for init, reply, msg in cal_exchanges(raw):
+            if init not in anchor_ids or reply not in anchor_ids or init == reply:
+                continue
+            d = message_distance_m(msg, delays.get(init, 0.0) + delays.get(reply, 0.0))
+            if d is None or not math.isfinite(d):
+                continue
+            out[(init, reply)].append(d)
+    return dict(out)
+
+
+def survey_summary(directed: DirectedDistances) -> str:
+    """One line per direction: n, mean, std, min, max (for the hardware check)."""
+    lines = []
+    for (a, b), vals in sorted(directed.items()):
+        v = np.asarray(vals)
+        lines.append(
+            f"{a}->{b}: n={len(v):3d}  mean={v.mean():.3f} m  std={v.std():.3f} m  "
+            f"min={v.min():.3f}  max={v.max():.3f}"
+        )
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Storing the survey (raw + converted) so it can be inspected / re-run
+# ---------------------------------------------------------------------------
+
+_SURVEY_FORMAT = 1
+
+
+def save_survey(
+    samples: Iterable[AnchorCalRaw],
+    path: str | Path,
+    config: TractorConfig | None = None,
+    anchor_ids: tuple[str, ...] = ANCHOR_IDS,
+) -> DirectedDistances:
+    """Write one survey to a JSON file and return its converted distances.
+
+    The file holds:
+        * ``raw``: every AnchorCalRaw exactly as received, so the survey can be
+          re-calibrated later with different antenna delays or thresholds
+          (``calibrate(load_survey(path), new_config)``),
+        * ``distances_m``: the converted per-direction distances, keyed
+          "MA->A1", for plotting / the hardware check,
+        * the antenna delays used for that conversion and a UTC timestamp.
+
+    Overwrites ``path``; creates parent folders.
+    """
+    config = config or TractorConfig()
+    samples = list(samples)
+    directed = survey_distances(samples, config.ranging, anchor_ids)
+    doc = {
+        "format": _SURVEY_FORMAT,
+        "saved_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "anchor_ids": list(anchor_ids),
+        "antenna_delay_m": dict(config.ranging.antenna_delay_m),
+        "distances_m": {f"{a}->{b}": vals for (a, b), vals in sorted(directed.items())},
+        "raw": [dataclasses.asdict(s) for s in samples],
+    }
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(doc, indent=1), encoding="utf-8")
+    return directed
+
+
+def load_survey(path: str | Path) -> list[AnchorCalRaw]:
+    """Read the raw samples back from a file written by ``save_survey``.
+
+    Raises:
+        ValueError: Not a survey file, or a sample with missing/extra fields.
+    """
+    doc = json.loads(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(doc, dict) or doc.get("format") != _SURVEY_FORMAT or "raw" not in doc:
+        raise ValueError(f"{path}: not a calibration survey file (format {_SURVEY_FORMAT})")
+    names = {f.name for f in dataclasses.fields(AnchorCalRaw)}
+    samples = []
+    for i, entry in enumerate(doc["raw"]):
+        if set(entry) != names:
+            raise ValueError(f"{path}: sample {i} has fields {sorted(entry)}, expected {sorted(names)}")
+        samples.append(AnchorCalRaw(**{k: tuple(v) for k, v in entry.items()}))
+    return samples
+
+
+def load_survey_distances(path: str | Path) -> DirectedDistances:
+    """Read the stored converted distances from a ``save_survey`` file."""
+    doc = json.loads(Path(path).read_text(encoding="utf-8"))
+    out: DirectedDistances = {}
+    for key, vals in doc.get("distances_m", {}).items():
+        a, b = key.split("->")
+        out[(a, b)] = [float(v) for v in vals]
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Step 1: outliers out, one distance per pair
+# ---------------------------------------------------------------------------
+
+
+def remove_outliers(values: list[float], k: float, sigma_floor: float) -> tuple[list[float], int]:
+    """Drop values more than ``k`` robust sigmas from the median.
+
+    Robust sigma = MAD x 1.4826, but never below ``sigma_floor`` so a very
+    tight cluster doesn't throw away samples that are only mm off.
+
+    Returns:
+        (kept values, number rejected).
+    """
+    if not values:
+        return [], 0
+    v = np.asarray(values, dtype=float)
+    med = float(np.median(v))
+    sigma = max(_MAD_TO_SIGMA * float(np.median(np.abs(v - med))), sigma_floor)
+    mask = np.abs(v - med) <= k * sigma
+    return v[mask].tolist(), int((~mask).sum())
+
+
+def estimate_pairs(
+    directed: DirectedDistances,
+    anchor_ids: tuple[str, ...],
+    cfg: CalibrationConfig,
+) -> tuple[list[AnchorCalCleaned], list[str], list[str]]:
+    """Step 1: one clean distance per anchor pair.
+
+    Outliers are removed separately in each direction. A direction with fewer
+    than ``min_samples_per_direction`` survivors is not used (warning); a pair
+    with no usable direction fails (reason).
+
+    Returns:
+        (pairs, warnings, reasons)
+    """
+    pairs: list[AnchorCalCleaned] = []
+    warnings: list[str] = []
+    reasons: list[str] = []
+    for a, b in combinations(anchor_ids, 2):
+        kept_by_dir: dict[tuple[str, str], list[float]] = {}
+        n_rejected = 0
+        for d in ((a, b), (b, a)):
+            raw = directed.get(d, [])
+            kept, rej = remove_outliers(raw, cfg.outlier_k, cfg.outlier_sigma_floor_m)
+            n_rejected += rej
+            if len(kept) >= cfg.min_samples_per_direction:
+                kept_by_dir[d] = kept
+            else:
+                n_rejected += len(kept)
+                warnings.append(
+                    f"{d[0]}->{d[1]}: only {len(kept)} usable of {len(raw)} samples "
+                    f"(need {cfg.min_samples_per_direction}); direction not used"
+                )
+        if not kept_by_dir:
+            reasons.append(f"Pair {a}-{b}: no direction had enough good samples")
+            continue
+
+        all_vals = np.concatenate([np.asarray(v) for v in kept_by_dir.values()])
+        if len(kept_by_dir) == 2:
+            gap = abs(float(np.mean(kept_by_dir[(a, b)])) - float(np.mean(kept_by_dir[(b, a)])))
+            if gap > cfg.direction_gap_warn_m:
+                warnings.append(
+                    f"Pair {a}-{b}: directions disagree by {gap:.3f} m "
+                    f"(possible blocked line of sight)"
+                )
+        else:
+            gap = math.nan
+        pairs.append(AnchorCalCleaned(
+            anchorA=a,
+            anchorB=b,
+            distance_m=float(all_vals.mean()),
+            stdev_m=float(all_vals.std(ddof=1)) if len(all_vals) > 1 else 0.0,
+            n_used=int(len(all_vals)),
+            n_rejected=n_rejected,
+            direction_gap_m=gap,
+        ))
+    return pairs, warnings, reasons
+
+
+# ---------------------------------------------------------------------------
+# Step 2: can these distances describe a real layout?
+# ---------------------------------------------------------------------------
+
+
+def check_pairs(pairs: list[AnchorCalCleaned], anchor_ids: tuple[str, ...], cfg: CalibrationConfig) -> list[str]:
+    """Every pair present with a positive distance, and every triangle closes.
+
+    Returns:
+        Reasons the pairs can't be solved (empty list = OK).
+    """
+    reasons: list[str] = []
+    dist = {frozenset((p.anchorA, p.anchorB)): p.distance_m for p in pairs}
+    for a, b in combinations(anchor_ids, 2):
+        d = dist.get(frozenset((a, b)))
+        if d is None:
+            reasons.append(f"Pair {a}-{b}: missing")
+        elif d <= 0:
+            reasons.append(f"Pair {a}-{b}: distance {d:.3f} m is not positive")
+    if reasons:
+        return reasons
+
+    tol = cfg.triangle_tolerance_m
+    for a, b, c in combinations(anchor_ids, 3):
+        ab, ac, bc = dist[frozenset((a, b))], dist[frozenset((a, c))], dist[frozenset((b, c))]
+        for side, name, s1, s2 in ((ab, f"{a}-{b}", ac, bc), (ac, f"{a}-{c}", ab, bc), (bc, f"{b}-{c}", ab, ac)):
+            if side > s1 + s2 + tol:
+                reasons.append(
+                    f"Triangle {a}/{b}/{c}: {name} = {side:.3f} m is longer than the "
+                    f"other two sides combined ({s1 + s2:.3f} m)"
+                )
+    return reasons
+
+
+# ---------------------------------------------------------------------------
+# Steps 3-4: MDS + robust least squares, then fix the frame
+# ---------------------------------------------------------------------------
+
+
+def distance_matrix(pairs: list[AnchorCalCleaned], anchor_ids: tuple[str, ...]) -> np.ndarray:
+    """Symmetric n x n matrix of measured distances (m), zero diagonal.
+
+    Row/column i is anchor_ids[i]. A missing pair would stay 0, which is why
+    ``check_pairs`` must run first.
+    """
+    index = {a: i for i, a in enumerate(anchor_ids)}
+    D = np.zeros((len(anchor_ids), len(anchor_ids)))
+    for p in pairs:
+        i, j = index[p.anchorA], index[p.anchorB]
+        D[i, j] = D[j, i] = p.distance_m
+    return D
+
+
+def classical_mds(D: np.ndarray) -> tuple[np.ndarray, float]:
+    """Closed-form 2D positions from a distance matrix.
+
+    With squared distances D2, the double-centered matrix
+        B = -1/2 * J @ D2 @ J,   J = I - (1/n) * ones
+    equals X @ X.T for positions X centered on their mean. The top two
+    eigenvectors of B, scaled by sqrt(eigenvalue), are those positions.
+
+    Returns:
+        (X, flatness): X is n x 2 (centered, arbitrary rotation); flatness =
+        second / first eigenvalue. Near 0 means the points are almost in a
+        line and the layout can't be solved reliably.
+    """
+    n = D.shape[0]
+    J = np.eye(n) - np.ones((n, n)) / n
+    B = -0.5 * J @ (D ** 2) @ J
+    eigvals, eigvecs = np.linalg.eigh(B)          # ascending order
+    order = np.argsort(eigvals)[::-1][:2]
+    top = np.clip(eigvals[order], 0.0, None)      # noise can make them slightly negative
+    X = eigvecs[:, order] * np.sqrt(top)
+    flatness = float(top[1] / top[0]) if top[0] > 0 else 0.0
+    return X, flatness
+
+
+def signed_area(X: np.ndarray) -> float:
+    """Shoelace formula: positive if the points run counter-clockwise.
+
+    Example: (0,0) -> (15,0) -> (15,12) -> (0,12) gives +180.
+    """
+    x, y = X[:, 0], X[:, 1]
+    return 0.5 * float(np.sum(x * np.roll(y, -1) - np.roll(x, -1) * y))
+
+
+def align(X: np.ndarray, winding: str = "ccw") -> np.ndarray:
+    """Row 0 (MA) to the origin, row 1 (A1) onto +x, mirror chosen per ``winding``.
+
+    Only moves, rotates and (maybe) mirrors: distances are unchanged. Also
+    useful in tests to put a TRUE layout in the same frame as a solved one.
+
+    If the walk MA -> A1 -> A2 -> A3 crosses itself, the area's sign isn't
+    meaningful and the mirror choice may be wrong.
+
+    Raises:
+        ValueError: winding is not "ccw" or "cw".
+    """
+    if winding not in ("ccw", "cw"):
+        raise ValueError(f"winding must be 'ccw' or 'cw', got {winding!r}")
+    Y = np.asarray(X, dtype=float) - X[0]
+    angle = math.atan2(Y[1, 1], Y[1, 0])
+    c, s = math.cos(-angle), math.sin(-angle)
+    Y = Y @ np.array([[c, s], [-s, c]])           # rotate rows by -angle
+    Y[1, 1] = 0.0                                 # exact, not 1e-16
+    area = signed_area(Y)
+    if (winding == "ccw" and area < 0) or (winding == "cw" and area > 0):
+        Y[:, 1] = -Y[:, 1]
+    return Y
+
+
+def refine(
+    X0: np.ndarray,
+    pairs: list[AnchorCalCleaned],
+    anchor_ids: tuple[str, ...],
+    sigma_floor_m: float = 0.02,
+) -> np.ndarray:
+    """Robust least-squares refinement of an aligned layout (step 3b).
+
+    MA stays at (0, 0) and A1 at (x, 0), leaving 2n - 3 unknowns. Each pair's
+    error is divided by its spread (floored at ``sigma_floor_m``) so noisy
+    pairs count less, and "soft_l1" with f_scale=3 grows only linearly beyond
+    ~3 spreads, so one bad pair can't drag the whole layout.
+    """
+    n = len(anchor_ids)
+    index = {a: i for i, a in enumerate(anchor_ids)}
+    ij = np.array([(index[p.anchorA], index[p.anchorB]) for p in pairs])
+    measured = np.array([p.distance_m for p in pairs])
+    sigma = np.array([max(p.stdev_m, sigma_floor_m) for p in pairs])
+
+    def unpack(params: np.ndarray) -> np.ndarray:
+        X = np.zeros((n, 2))
+        X[1, 0] = params[0]
+        X[2:] = params[1:].reshape(n - 2, 2)
+        return X
+
+    def residuals(params: np.ndarray) -> np.ndarray:
+        X = unpack(params)
+        solved = np.linalg.norm(X[ij[:, 0]] - X[ij[:, 1]], axis=1)
+        return (solved - measured) / sigma
+
+    p0 = np.concatenate([[X0[1, 0]], X0[2:].ravel()])
+    fit = least_squares(residuals, p0, loss="soft_l1", f_scale=3.0)
+    return unpack(fit.x)
+
+
+def solve_layout(
+    pairs: list[AnchorCalCleaned], anchor_ids: tuple[str, ...], cfg: CalibrationConfig
+) -> tuple[AnchorCoordinates | None, dict[tuple[str, str], float], list[str]]:
+    """Steps 3 + 4: from pair distances to anchor positions.
+
+    Returns:
+        (layout, residuals, reasons). residuals[(a, b)] = solved - measured
+        distance (m). layout is None only if the anchors are too close to a
+        line to solve.
+    """
+    D = distance_matrix(pairs, anchor_ids)
+    X, flatness = classical_mds(D)
+    if flatness < cfg.min_flatness_ratio:
+        return None, {}, [
+            f"Anchors are almost in a line (flatness {flatness:.3f} < "
+            f"{cfg.min_flatness_ratio}); spread them out and re-run"
+        ]
+    X = align(X, cfg.winding)
+    X = refine(X, pairs, anchor_ids, cfg.outlier_sigma_floor_m)
+    X = align(X, cfg.winding)
+
+    layout = AnchorCoordinates({a: (float(X[i, 0]), float(X[i, 1])) for i, a in enumerate(anchor_ids)})
+    residuals = {
+        (p.anchorA, p.anchorB): float(np.linalg.norm(layout.xy(p.anchorA) - layout.xy(p.anchorB)) - p.distance_m)
+        for p in pairs
+    }
+    return layout, residuals, []
+
+
+# ---------------------------------------------------------------------------
+# Step 5 + the full pipeline
+# ---------------------------------------------------------------------------
+
+
+def validate(residuals: dict[tuple[str, str], float], cfg: CalibrationConfig) -> tuple[float, list[str]]:
+    """Step 5: does the solved layout reproduce what was measured?
+
+    Returns:
+        (rms residual in m, reasons). Fails if the RMS exceeds
+        ``max_rms_residual_m`` or any single pair exceeds ``max_pair_residual_m``.
+    """
+    if not residuals:
+        return math.nan, ["No residuals to validate"]
+    r = np.array(list(residuals.values()))
+    rms = float(np.sqrt(np.mean(r ** 2)))
+    reasons = []
+    if rms > cfg.max_rms_residual_m:
+        reasons.append(f"Layout fits the measurements poorly: RMS {rms:.3f} m > {cfg.max_rms_residual_m} m")
+    for (a, b), res in residuals.items():
+        if abs(res) > cfg.max_pair_residual_m:
+            reasons.append(f"Pair {a}-{b} is off by {res:+.3f} m (limit {cfg.max_pair_residual_m} m)")
+    return rms, reasons
 
 
 def calibrate(
-    samples: list[AnchorCalRaw] | tuple[AnchorCalRaw, ...],
+    samples: Iterable[AnchorCalRaw],
     config: TractorConfig | None = None,
     anchor_ids: tuple[str, ...] = ANCHOR_IDS,
-) -> None:
-    """Run the full anchor calibration on one survey's raw samples.
+) -> CalibrationResult:
+    """Run the full anchor calibration on one survey's raw samples."""
+    config = config or TractorConfig()
+    cfg = config.calibration
+
+    directed = survey_distances(samples, config.ranging, anchor_ids)
+    pairs, warnings, reasons = estimate_pairs(directed, anchor_ids, cfg)
+
+    def failed(why: list[str], residuals=None, rms=math.nan, coords=None) -> CalibrationResult:
+        return CalibrationResult(False, coords, pairs, residuals or {}, rms, warnings, why)
+
+    if reasons:
+        return failed(reasons)
+    reasons = check_pairs(pairs, anchor_ids, cfg)
+    if reasons:
+        return failed(reasons)
+
+    layout, residuals, reasons = solve_layout(pairs, anchor_ids, cfg)
+    if layout is None:
+        return failed(reasons)
+
+    rms, reasons = validate(residuals, cfg)
+    if reasons:
+        # Keep the layout so the user can look at what went wrong.
+        return failed(reasons, residuals, rms, layout)
+    return CalibrationResult(True, layout, pairs, residuals, rms, warnings, [])
+
+
+def calibrate_from_source(
+    source: DataSource,
+    config: TractorConfig | None = None,
+    survey_path: str | Path | None = None,
+    layout_path: str | Path | None = None,
+    anchor_ids: tuple[str, ...] = ANCHOR_IDS,
+) -> CalibrationResult:
+    """Collect one survey from a DataSource, store it, calibrate, store the layout.
+
+    Args:
+        source: Where the survey comes from (USB, replay, ...).
+        config: App config, or None for defaults.
+        survey_path: If given, the raw + converted survey is written here
+            (JSON, see ``save_survey``), whether or not calibration succeeds,
+            so a failed survey can still be inspected.
+        layout_path: If given AND calibration succeeds, the anchor positions
+            are written here (TOML, see ``save_layout``) for tracking.
     """
-    pass
+    config = config or TractorConfig()
+    samples = list(source.cal_samples())
+    if survey_path is not None:
+        save_survey(samples, survey_path, config, anchor_ids)
+    result = calibrate(samples, config, anchor_ids)
+    if result.finished and layout_path is not None and result.coords is not None:
+        save_layout(result.coords, layout_path)
+    return result
 
 
-def calibrate_from_source(source: DataSource, config: TractorConfig | None = None) -> None:
-    """Collect one survey from a DataSource (USB, simulator, replay) and calibrate.
-    """
-    pass
-
+# ---------------------------------------------------------------------------
+# Storing the layout
+# ---------------------------------------------------------------------------
 
 # Anchor positions further than this (m) from the frame convention
 # (MA at the origin, A1 on the +x axis) are rejected by load_layout.
@@ -85,6 +557,7 @@ def save_layout(layout: AnchorCoordinates, path: str | Path) -> None:
     lines = ["# Anchor positions in meters (MA at origin, A1 on +x).", "[anchors]"]
     for anchor_id, (x, y) in layout.relativePositions.items():
         lines.append(f"{anchor_id} = [{float(x)!r}, {float(y)!r}]")
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
     Path(path).write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 

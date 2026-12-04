@@ -75,22 +75,27 @@ class TrackerReport:
 
 @dataclass(frozen=True)
 class AnchorCalCleaned:
-    """The cleaned-up distance between anchors after averaging the survey. Should return 6 distances.
-    These distances have been averaged fully. The are the final Eucliedean distances, not coordinates.
+    """The cleaned-up distance between two anchors after averaging the survey.
+    One per pair (six for four anchors). This is a distance, not coordinates.
 
     Attributes:
-        distance_m: Robust average of all kept samples, both directions, in meters.
+        anchorA, anchorB: The pair, in ANCHOR_IDS order (e.g. "MA", "A1").
+        distance_m: Average of all kept samples, both directions, in meters.
         stdev_m: Standard deviation of the kept samples, in meters.
         n_used: Number of samples kept after outlier removal.
-        n_rejected: Number of samples thrown out as outliers.
-        direction_gap_m: |mean(anchorInit->anchorReply) - mean(anchorReply->anchorInit)|. A large gap usually means
-            one direction had a blocked line of sight. NaN if only one direction had any data.
+        n_rejected: Number of samples not used (outliers, or a direction with
+            too few samples).
+        direction_gap_m: |mean(A->B) - mean(B->A)|. A large gap usually means
+            one direction had a blocked line of sight. NaN if only one
+            direction was usable.
     """
-    distnace_m: float
-    stdev_m: int
+    anchorA: str
+    anchorB: str
+    distance_m: float
+    stdev_m: float
     n_used: int
     n_rejected: int
-    direction_gap_m: int
+    direction_gap_m: float
 
 @dataclass(frozen=True)
 class AnchorCoordinates:
@@ -115,13 +120,26 @@ class AnchorCoordinates:
 
 
 @dataclass
-class CalibrationResult: #this likely just needs to get redone
+class CalibrationResult:
     """Outcome of one anchor-calibration run.
+
+    Attributes:
+        finished: True if calibration succeeded and ``coords`` can be used.
+        coords: Solved anchor positions. Also filled when only validation
+            failed, so the bad layout can be inspected; None if solving never ran.
+        pairDistances: The clean pair distances that were solved from.
+        residuals: {(a, b): solved - measured distance (m)} per pair.
+        rms_residual_m: RMS of ``residuals`` (NaN if solving never ran).
+        warnings: Non-fatal problems to show the user.
+        reasons: Why calibration failed (empty if finished).
     """
-    finished: bool 
-    coords: AnchorCoordinates | None  
-    pairDistances: AnchorCalCleaned 
+    finished: bool
+    coords: AnchorCoordinates | None
+    pairDistances: list[AnchorCalCleaned]
+    residuals: dict[tuple[str, str], float]
+    rms_residual_m: float
     warnings: list[str]
+    reasons: list[str]
 
 # ---------------------------------------------------------------------------
 # Tracking results

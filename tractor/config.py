@@ -15,8 +15,8 @@ anchor calibration and saved separately (``anchors.toml``, see
 ``calibration/calibrate.py``).
 
 Sections and which code reads them:
-    [ranging]      RangingConfig      -> twr.py via calibration/clean.py and tracking/tracker.py
-    [calibration]  CalibrationConfig  -> calibration/clean.py, solve.py, calibrate.py
+    [ranging]      RangingConfig      -> twr.py via calibration/calibrate.py and tracking/tracker.py
+    [calibration]  CalibrationConfig  -> calibration/calibrate.py
     [ekf]          EKFConfig          -> tracking/ekf.py, tracking/tracker.py
 
 The values most likely to need changing for the REAL setup (marked

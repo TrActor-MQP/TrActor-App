@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import math
 
 from tractor.config import RangingConfig
@@ -37,9 +38,18 @@ def to_floor_distance(d: float, height_offset_m: float) -> float:
 
 
 def cal_exchanges(raw: AnchorCalRaw) -> list[tuple[str, str, AnchorMessage]]:
-    # iterates the 12 pairNX fields with dataclasses.fields() and turns each tuple into an AnchorMessage. This keeps
-    # the awkward 12-field layout in one place.
-    pass  # TODO: calibration work
+    """Unpack the 12 pairNX fields of one survey sample.
+
+    Returns [(initiator, responder, AnchorMessage), ...]. The message is named
+    after the responder and holds that exchange's tround1/treply1/timesync, so
+    ``message_distance_m`` converts it like any tracking reply. This keeps the
+    awkward 12-field layout in one place.
+    """
+    out = []
+    for f in dataclasses.fields(raw):
+        init, reply, tround1, treply1, timesync = getattr(raw, f.name)
+        out.append((init, reply, AnchorMessage(reply, tround1, treply1, timesync)))
+    return out
 
 
 def report_ranges(report: TrackerReport, anchor_ids: tuple[str, ...], ranging: RangingConfig) -> dict[str, float]:
