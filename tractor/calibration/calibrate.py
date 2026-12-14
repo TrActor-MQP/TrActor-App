@@ -18,12 +18,6 @@
 On failure the app should show ``result.reasons`` to the user and offer to
 re-run the survey.
 
-Why both directions are measured: in a survey every anchor takes a turn as
-initiator, so each pair is ranged twice (a->b timed by a's clock, b->a timed
-by b's). On a clear path both read the same. If something stands closer to
-one anchor, or a reflection is picked up in only one direction, they differ,
-which is the direction-gap warning.
-
 MDS (step 3a): given all pairwise distances, classical multidimensional
 scaling finds point positions in closed form (one eigen-decomposition, no
 starting guess). Exact for perfect distances, a good start for noisy ones.
@@ -74,12 +68,23 @@ from tractor.sources import DataSource
 from tractor.twr import cal_exchanges, message_distance_m
 from tractor.types import AnchorCalCleaned, AnchorCalRaw, AnchorCoordinates, CalibrationResult
 
-# Directed pair (initiator, responder) -> list of distances in meters.
 DirectedDistances = dict[tuple[str, str], list[float]]
+"""Raw range samples grouped by anchor-tag pair.
+
+Key: (initiator_id, responder_id). Value: every distance in meters 
+measured for that pair, in the order it was received, with no filtering 
+or averaging.
+
+Example:
+    {("MA", "A1"): [2.01, 2.00, 2.03],
+     ("A1", "A2"): [3.48, 3.51]}
+"""
 
 # MAD -> standard deviation for normally distributed noise.
 _MAD_TO_SIGMA = 1.4826
-
+''' Conversion factor from Median Absolute Deviation to standard deviation for Gaussian noise. 
+MAD measured the how spread out numbers are around the median, more robust to outliers.
+'''
 
 # ---------------------------------------------------------------------------
 # Step 0: raw survey -> meters
@@ -98,21 +103,31 @@ def survey_distances(
     are at the same height. Missed replies and exchanges naming an anchor
     outside ``anchor_ids`` are skipped.
     """
+    # account for hardware based delays
     delays = ranging.antenna_delay_m
+    # initializes dictionary for each anchor pair and distances in meters
     out: DirectedDistances = defaultdict(list)
     for raw in samples:
         for init, reply, msg in cal_exchanges(raw):
+            # if either anchor is unknown or the same, skip it
             if init not in anchor_ids or reply not in anchor_ids or init == reply:
                 continue
+            # convert the message to a distance in meters, subtracting the hardware delay
             d = message_distance_m(msg, delays.get(init, 0.0) + delays.get(reply, 0.0))
+            # skip if the distance is none, infinity, or NaN
+            # TODO: make it throw a missed achor error if not done already
             if d is None or not math.isfinite(d):
                 continue
+            # append distance to out dictionary for the anchor pair
             out[(init, reply)].append(d)
     return dict(out)
 
-
+# debug help: print(survey_summary(survey_distances(samples, config.ranging, anchor_ids)))
+# prints relevant survey info
 def survey_summary(directed: DirectedDistances) -> str:
-    """One line per direction: n, mean, std, min, max (for the hardware check)."""
+    """Prints relevant survey info.
+    One line per direction: n, mean, std, min, max (for the hardware check).
+    """
     lines = []
     for (a, b), vals in sorted(directed.items()):
         v = np.asarray(vals)
@@ -125,6 +140,7 @@ def survey_summary(directed: DirectedDistances) -> str:
 
 # ---------------------------------------------------------------------------
 # Storing the survey (raw + converted) so it can be inspected / re-run
+# Printing and saving functions for testing and debugging, not part of the calibration pipeline.
 # ---------------------------------------------------------------------------
 
 _SURVEY_FORMAT = 1
@@ -209,11 +225,13 @@ def remove_outliers(values: list[float], k: float, sigma_floor: float) -> tuple[
     """
     if not values:
         return [], 0
-    v = np.asarray(values, dtype=float)
-    med = float(np.median(v))
-    sigma = max(_MAD_TO_SIGMA * float(np.median(np.abs(v - med))), sigma_floor)
-    mask = np.abs(v - med) <= k * sigma
-    return v[mask].tolist(), int((~mask).sum())
+    betterVals = np.asarray(values, dtype=float)
+    med = float(np.median(betterVals))
+    sigma = max(_MAD_TO_SIGMA * float(np.median(np.abs(betterVals - med))), sigma_floor)
+    # keeps all values within k sigma's of the median
+    mask = np.abs(betterVals - med) <= k * sigma
+    # returns the kept values and the number of rejected values
+    return betterVals[mask].tolist(), int((~mask).sum())
 
 
 def estimate_pairs(
@@ -233,38 +251,44 @@ def estimate_pairs(
     pairs: list[AnchorCalCleaned] = []
     warnings: list[str] = []
     reasons: list[str] = []
-    for a, b in combinations(anchor_ids, 2):
+    # iterate over all unique pairs of anchors
+    for anchorA, anchorB in combinations(anchor_ids, 2):
         kept_by_dir: dict[tuple[str, str], list[float]] = {}
         n_rejected = 0
-        for d in ((a, b), (b, a)):
+        # iterate over both directions individually, remove outliers
+        for d in ((anchorA, anchorB), (anchorB, anchorA)):
             raw = directed.get(d, [])
             kept, rej = remove_outliers(raw, cfg.outlier_k, cfg.outlier_sigma_floor_m)
             n_rejected += rej
             if len(kept) >= cfg.min_samples_per_direction:
                 kept_by_dir[d] = kept
-            else:
+            else: # if not enough samples are kept, throw warnings
                 n_rejected += len(kept)
                 warnings.append(
                     f"{d[0]}->{d[1]}: only {len(kept)} usable of {len(raw)} samples "
                     f"(need {cfg.min_samples_per_direction}); direction not used"
                 )
+        # if no direction has enough good samples, throw another warning "reason"
         if not kept_by_dir:
-            reasons.append(f"Pair {a}-{b}: no direction had enough good samples")
+            reasons.append(f"Pair {anchorA}-{anchorB}: no direction had enough good samples")
             continue
-
+        # combine the kept values from both directions for the pair, and calculate the gap between them
         all_vals = np.concatenate([np.asarray(v) for v in kept_by_dir.values()])
         if len(kept_by_dir) == 2:
-            gap = abs(float(np.mean(kept_by_dir[(a, b)])) - float(np.mean(kept_by_dir[(b, a)])))
+            # calculate the difference between the two directions for the pair, and throw warning if it exceeds threshold
+            gap = abs(float(np.mean(kept_by_dir[(anchorA, anchorB)])) - float(np.mean(kept_by_dir[(anchorB, anchorA)])))
             if gap > cfg.direction_gap_warn_m:
                 warnings.append(
-                    f"Pair {a}-{b}: directions disagree by {gap:.3f} m "
+                    f"Pair {anchorA}-{anchorB}: directions disagree by {gap:.3f} m "
                     f"(possible blocked line of sight)"
                 )
         else:
             gap = math.nan
+        # append the cleaned pair to the list of pairs, with the mean distance, standard deviation, number of used samples, 
+        # number of rejected samples, and the gap between directions
         pairs.append(AnchorCalCleaned(
-            anchorA=a,
-            anchorB=b,
+            anchorA=anchorA,
+            anchorB=anchorB,
             distance_m=float(all_vals.mean()),
             stdev_m=float(all_vals.std(ddof=1)) if len(all_vals) > 1 else 0.0,
             n_used=int(len(all_vals)),
@@ -286,27 +310,30 @@ def check_pairs(pairs: list[AnchorCalCleaned], anchor_ids: tuple[str, ...], cfg:
         Reasons the pairs can't be solved (empty list = OK).
     """
     reasons: list[str] = []
+    ## Checks positive and present distances
+    # build a dict of distances to use for each pair
     dist = {frozenset((p.anchorA, p.anchorB)): p.distance_m for p in pairs}
-    for a, b in combinations(anchor_ids, 2):
-        d = dist.get(frozenset((a, b)))
+    for anchorA, anchorB in combinations(anchor_ids, 2):
+        d = dist.get(frozenset((anchorA, anchorB)))
         if d is None:
-            reasons.append(f"Pair {a}-{b}: missing")
+            reasons.append(f"Pair {anchorA}-{anchorB}: missing")
         elif d <= 0:
-            reasons.append(f"Pair {a}-{b}: distance {d:.3f} m is not positive")
+            reasons.append(f"Pair {anchorA}-{anchorB}: distance {d:.3f} m is not positive")
     if reasons:
         return reasons
 
+    # Checks there are three usable anchor pairs
     tol = cfg.triangle_tolerance_m
-    for a, b, c in combinations(anchor_ids, 3):
-        ab, ac, bc = dist[frozenset((a, b))], dist[frozenset((a, c))], dist[frozenset((b, c))]
-        for side, name, s1, s2 in ((ab, f"{a}-{b}", ac, bc), (ac, f"{a}-{c}", ab, bc), (bc, f"{b}-{c}", ab, ac)):
+    for anchorA, anchorB, anchorC in combinations(anchor_ids, 3):
+        # get the distances for all triangles made by all anchor pairs to make sure it can calibrate                                                                 
+        ab, ac, bc = dist[frozenset((anchorA, anchorB))], dist[frozenset((anchorA, anchorC))], dist[frozenset((anchorB, anchorC))]
+        for side, name, s1, s2 in ((ab, f"{anchorA}-{anchorB}", ac, bc), (ac, f"{anchorA}-{anchorC}", ab, bc), (bc, f"{anchorB}-{anchorC}", ab, ac)):
             if side > s1 + s2 + tol:
                 reasons.append(
-                    f"Triangle {a}/{b}/{c}: {name} = {side:.3f} m is longer than the "
+                    f"Triangle {anchorA}/{anchorB}/{anchorC}: {name} = {side:.3f} m is longer than the "
                     f"other two sides combined ({s1 + s2:.3f} m)"
                 )
     return reasons
-
 
 # ---------------------------------------------------------------------------
 # Steps 3-4: MDS + robust least squares, then fix the frame
