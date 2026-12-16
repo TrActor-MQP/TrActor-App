@@ -79,7 +79,7 @@ class UsbSource:
         self.portName = portName
         self.baudrate = baudrate # TODO: confirm with chase
         self.ser = serial.Serial()
-        self._buffer = bytearray()
+        self._buf = bytearray()
         self.anchorNames: dict[int, str] = {}  # UWB address -> "MA"/"A1"/..., filled by ANCHORS READY
         self.badFrames = 0
 
@@ -103,7 +103,7 @@ class UsbSource:
     # ------------------------------------------------------------------
     # RECEIVING RAW DATA
     # ------------------------------------------------------------------
-
+    # TODO: add clean stop to stream if cable unplugged or no data
     def parse_frame(self, raw: bytes):
         f = cobs.decode(raw) # raw = bytes between two 0x00s, without the 0x00
         if len(f) < self.HDR.size + self.CRC.size:
@@ -154,7 +154,7 @@ class UsbSource:
     # ------------------------------------------------------------------
     # PAYLOAD PARSING
     # ------------------------------------------------------------------
-
+    # TODO: fix wrong payload sizes crashing everything, add error handling
     def parse_survey(self, p: bytes):
         initiator, seq = self.SURVEY_HEAD.unpack_from(p, 0)
         responders = list(self.ANCHOR.iter_unpack(p[3:39]))   # 3 tuples
@@ -176,10 +176,11 @@ class UsbSource:
         """Anchor name for a UWB address, or the address in hex if not known yet."""
         return self.anchorNames.get(address, f"0x{address:04X}")
 
-      # ------------------------------------------------------------------
+    # ------------------------------------------------------------------
     # DataSource interface (plain tuples -> data types)
     # ------------------------------------------------------------------
-
+    # TODO: add timeout with ACK error handling, handle if SURVEY DONE lost, and figure out if start calibration will retry, likely every 250ms up to 3 tries
+    # TODO: wait for ANCHORS READY before starting calibration, and handle if it gets lost 
     def cal_samples(self) -> Iterator[AnchorCalRaw]:
         """Start a survey, then yield one AnchorCalRaw per round, until SURVEY DONE.
 
@@ -214,6 +215,9 @@ class UsbSource:
     # ------------------------------------------------------------------
 
     # TODO: This needs work
+    # TODO: So this only contains data from one round, so only one anchor as initiator
+    # i need to know how the anchors run calibration to know if they need to be handled by separate 
+    # methods or if it can just get looped through
     def to_anchor_cal_raw(self, round_: dict[str, list]) -> AnchorCalRaw:
         # (initiator, responder) -> (init, reply, tround1, treply1, timesync)
         pairs = {}
