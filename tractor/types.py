@@ -11,7 +11,7 @@ import numpy as np
 
 @dataclass(frozen=True)
 class AnchorMessage: # TODO: figure out what wearableIDs look like
-    anchorName: int # MA, A1, A2, A3
+    anchorName: str # MA, A1, A2, A3
     tround1: float
     treply1: float
     timesync: float
@@ -27,7 +27,7 @@ class WearableAttributes:
 
 @dataclass(frozen=True)
 class AnchorCalRaw:
-    initAnchor: int
+    initAnchor: str
     anchor1: AnchorMessage
     anchor2: AnchorMessage
     anchor3: AnchorMessage
@@ -38,10 +38,10 @@ class TrackerReport:
     """Everything one wearable reported in one TDMA message (USB message 0x84).
     """
     #superframe: int # TODO: check with Chase that this changes, the goal is to keep time
-    wearableName: int
-    anchors: tuple[AnchorMessage, AnchorMessage, AnchorMessage, AnchorMessage]
-    imu: tuple[int, int,int] # accel accel gyro
-    mag: tuple[int, int, int]
+    wearableName: str
+    anchors: tuple[AnchorMessage, ...]
+    imu: tuple[float, float, float] # accel accel gyro
+    mag: tuple[float, float, float]
     battery: int
 
 
