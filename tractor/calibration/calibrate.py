@@ -45,7 +45,7 @@ from tractor.calibration.solve import solve_layout
 from tractor.config import CalibrationConfig, TractorConfig
 from tractor.constants import ANCHOR_IDS
 from tractor.sources import DataSource
-from tractor.types import AnchorCalRaw, CalibrationResult, AnchorCalCleaned, AnchorCoordinates
+from tractor.types import CalibrationResult, AnchorCalCleaned, AnchorCoordinates, Survey
 
 # TODO: Fix after knowing true packet contents
 
@@ -68,17 +68,22 @@ def validate(residuals: dict[tuple[str, str], float], cfg: CalibrationConfig) ->
 
 
 def calibrate(
-    samples: list[AnchorCalRaw] | tuple[AnchorCalRaw, ...],
+    survey: Survey,
     config: TractorConfig | None = None,
     anchor_ids: tuple[str, ...] = ANCHOR_IDS,
 ) -> None:
-    """Run the full anchor calibration on one survey's raw samples.
+    """Run the full anchor calibration on one survey.
+
+    Check ``survey.summary`` first: if it isn't complete, warn (or offer a
+    re-run) before solving with what arrived.
     """
     pass
 
 
 def calibrate_from_source(source: DataSource, config: TractorConfig | None = None) -> None:
     """Collect one survey from a DataSource (USB, simulator, replay) and calibrate.
+
+    ``source.run_survey()`` returns the whole Survey, or None if it was stopped.
     """
     pass
 

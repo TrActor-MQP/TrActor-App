@@ -55,7 +55,7 @@ class RangingConfig:
     # the bench at a known distance. Missing nodes default to 0.0.
     #
     # Wearables are keyed "W<short address>" (e.g. "W1"); see
-    # tracking/tracker.py::wearable_node_name for why that is temporary.
+    # constants.wearable_name for why "W1" means join order, not a specific board.
     #
     antenna_delay_m: dict[str, float] = field(default_factory=dict)
 

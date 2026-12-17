@@ -37,13 +37,7 @@ import numpy as np
 from filterpy.kalman import ExtendedKalmanFilter
 
 from tractor.config import TractorConfig
-from tractor.tracking.adaptation import (
-    AdaptationRule,
-    FrameContext,
-    NoiseLearning,
-    default_rules,
-    initial_state,
-)
+
 from tractor.types import AnchorCoordinates, PositionEstimate
 
 # Ranges closer than this (m) are treated as this, so the Jacobian (which
@@ -105,7 +99,6 @@ class EKF:
         self,
         layout: AnchorCoordinates,
         config: Optional[TractorConfig] = None,
-        rules: Optional[Sequence[AdaptationRule]] = None,
         wearable: int = 0,
     ):
         """

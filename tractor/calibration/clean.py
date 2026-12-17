@@ -33,14 +33,17 @@ from typing import Iterable
 import numpy as np
 
 from tractor.config import CalibrationConfig, RangingConfig
-from tractor.types import AnchorCalRaw, CalibrationResult, AnchorCalCleaned, AnchorCoordinates
+from tractor.types import CalibrationResult, AnchorCalCleaned, AnchorCoordinates, Survey
 
 # TODO: Fix after knowing true packet contents
 
-def survey_distances(
-    samples: Iterable[AnchorCalRaw], ranging: RangingConfig) -> None:
-    """Convert raw survey samples into distances, grouped by direction.
+def survey_distances(survey: Survey, ranging: RangingConfig) -> None:
+    """Convert one survey into distances, grouped by direction.
+
+    Use twr.survey_exchanges(survey) for the (initiator, responder, message)
+    list and twr.message_distance_m for each distance.
     """
+    pass
     
 
 
@@ -52,7 +55,7 @@ def robust_average(values: list[float], k: float, sigma_floor: float) -> None:
 
 
 def estimate_pairs(
-    samples: Iterable[AnchorCalRaw],
+    survey: Survey,
     anchor_ids: tuple[str, ...],
     ranging: RangingConfig,
     cfg: CalibrationConfig,
