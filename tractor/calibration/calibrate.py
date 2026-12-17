@@ -58,6 +58,11 @@ from datetime import datetime, timezone
 from itertools import combinations
 from pathlib import Path
 from typing import Iterable
+import numpy as np
+import matplotlib.pyplot as plt
+from sklearn import manifold
+from sklearn.datasets import load_digits
+from sklearn.manifold import MDS
 
 import numpy as np
 from scipy.optimize import least_squares
@@ -66,7 +71,7 @@ from tractor.config import CalibrationConfig, RangingConfig, TractorConfig
 from tractor.constants import ANCHOR_IDS
 from tractor.sources import DataSource
 from tractor.twr import cal_exchanges, message_distance_m
-from tractor.types import AnchorCalCleaned, AnchorCalRaw, AnchorCoordinates, CalibrationResult
+from tractor.types import CalibrationResult, CalMessage, AnchorCalCleaned, AnchorCoordinates, Survey
 
 DirectedDistances = dict[tuple[str, str], list[float]]
 """Raw range samples grouped by anchor-tag pair.
@@ -92,7 +97,7 @@ MAD measured the how spread out numbers are around the median, more robust to ou
 
 
 def survey_distances(
-    samples: Iterable[AnchorCalRaw],
+    samples: Iterable[CalMessage],
     ranging: RangingConfig,
     anchor_ids: tuple[str, ...] = ANCHOR_IDS,
 ) -> DirectedDistances:
@@ -147,7 +152,7 @@ _SURVEY_FORMAT = 1
 
 
 def save_survey(
-    samples: Iterable[AnchorCalRaw],
+    samples: Iterable[CalMessage],
     path: str | Path,
     config: TractorConfig | None = None,
     anchor_ids: tuple[str, ...] = ANCHOR_IDS,
@@ -181,7 +186,7 @@ def save_survey(
     return directed
 
 
-def load_survey(path: str | Path) -> list[AnchorCalRaw]:
+def load_survey(path: str | Path) -> list[CalMessage]:
     """Read the raw samples back from a file written by ``save_survey``.
 
     Raises:
@@ -190,12 +195,12 @@ def load_survey(path: str | Path) -> list[AnchorCalRaw]:
     doc = json.loads(Path(path).read_text(encoding="utf-8"))
     if not isinstance(doc, dict) or doc.get("format") != _SURVEY_FORMAT or "raw" not in doc:
         raise ValueError(f"{path}: not a calibration survey file (format {_SURVEY_FORMAT})")
-    names = {f.name for f in dataclasses.fields(AnchorCalRaw)}
+    names = {f.name for f in dataclasses.fields(CalMessage)}
     samples = []
     for i, entry in enumerate(doc["raw"]):
         if set(entry) != names:
             raise ValueError(f"{path}: sample {i} has fields {sorted(entry)}, expected {sorted(names)}")
-        samples.append(AnchorCalRaw(**{k: tuple(v) for k, v in entry.items()}))
+        samples.append(CalMessage(**{k: tuple(v) for k, v in entry.items()}))
     return samples
 
 
@@ -502,7 +507,7 @@ def validate(residuals: dict[tuple[str, str], float], cfg: CalibrationConfig) ->
 
 
 def calibrate(
-    samples: Iterable[AnchorCalRaw],
+    samples: Iterable[CalMessage],
     config: TractorConfig | None = None,
     anchor_ids: tuple[str, ...] = ANCHOR_IDS,
 ) -> CalibrationResult:
@@ -552,7 +557,7 @@ def calibrate_from_source(
             are written here (TOML, see ``save_layout``) for tracking.
     """
     config = config or TractorConfig()
-    samples = list(source.cal_samples())
+    samples = list(source.to_cal_message())
     if survey_path is not None:
         save_survey(samples, survey_path, config, anchor_ids)
     result = calibrate(samples, config, anchor_ids)

@@ -29,18 +29,13 @@ import numpy as np
 
 from tractor import twr
 from tractor.config import TractorConfig
-from tractor.constants import SUPERFRAME_MODULUS
+from tractor.constants import SUPERFRAME_MODULUS, wearable_name
 from tractor.tracking.ekf import EKF
 from tractor.types import AnchorCoordinates, PositionEstimate, TrackerReport
 
 
-def wearable_node_name(address: int) -> str:
-    '''Assigns each wearable a unique identifier based on ID from firmware
-
-    Attributes:
-        address: address from firmware, may need to not be an int
-    '''
-    return f"W{address}"
+# One naming rule for wearables, shared with sources.py (see constants.wearable_name).
+wearable_node_name = wearable_name
 
 
 def imu_from_report(record: TrackerReport) -> list[float]:

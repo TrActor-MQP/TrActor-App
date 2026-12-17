@@ -1,16 +1,17 @@
 # Author: Delia Jasper
-# Updated: 2026-11-28
+# Updated: 2026-12-17
 
 # THIS SHOULD BE THE ONLY FILE DOING CONVERSION FROM TWR TO METERS
 
 from __future__ import annotations
-
 import dataclasses
 import math
 
 from tractor.config import RangingConfig
 from tractor.constants import DW_TIME_OFFSET, MISSED_REPLY, SPEED_OF_LIGHT, TIMESYNC_SCALE
-from tractor.types import AnchorCalRaw, AnchorMessage, TrackerReport
+from tractor.types import AnchorMessage, CalReport, Survey, TrackerReport
+
+
 
 
 def message_distance_m(msg: AnchorMessage, antenna_delay_m: float = 0.0) -> float | None:
@@ -36,20 +37,23 @@ def to_floor_distance(d: float, height_offset_m: float) -> float:
     """Straight-line (3D) range -> distance along the floor, given the height difference."""
     return math.sqrt(max(d * d - height_offset_m * height_offset_m, 0.0))
 
+def cal_exchanges(report: CalReport) -> list[tuple[str, str, AnchorMessage]]:
+    """Flatten one CalReport into (initiator, responder, AnchorMessage), up to 12.
 
-def cal_exchanges(raw: AnchorCalRaw) -> list[tuple[str, str, AnchorMessage]]:
-    """Unpack the 12 pairNX fields of one survey sample.
-
-    Returns [(initiator, responder, AnchorMessage), ...]. The message is named
-    after the responder and holds that exchange's tround1/treply1/timesync, so
-    ``message_distance_m`` converts it like any tracking reply. This keeps the
-    awkward 12-field layout in one place.
+    Entries whose reply was missed (Tround1 = MISSED_REPLY) are left out.
     """
     out = []
-    for f in dataclasses.fields(raw):
-        init, reply, tround1, treply1, timesync = getattr(raw, f.name)
-        out.append((init, reply, AnchorMessage(reply, tround1, treply1, timesync)))
+    for msg in report.calData:
+        for reply in (msg.anchor1, msg.anchor2, msg.anchor3):
+            if reply.tround1 != MISSED_REPLY:
+                out.append((msg.initAnchor, reply.anchorName, reply))
     return out
+
+
+def survey_exchanges(survey: Survey) -> list[tuple[str, str, AnchorMessage]]:
+    """Every usable exchange of a whole survey (up to 4 x 3 x N)."""
+    return [ex for report in survey.reports for ex in cal_exchanges(report)]
+
 
 
 def report_ranges(report: TrackerReport, anchor_ids: tuple[str, ...], ranging: RangingConfig) -> dict[str, float]:

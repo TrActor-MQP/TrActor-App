@@ -16,6 +16,8 @@ dependencies = [
     "scipy>=1.11",
     "filterpy>=1.4",
     "sympy>=1.12",
+    "pyserial>=3.5",
+    "cobs>=1.2",
 ]
 
 [project.optional-dependencies]
