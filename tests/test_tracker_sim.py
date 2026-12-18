@@ -11,7 +11,6 @@ import pytest
 from tractor import twr
 from tractor.config import TractorConfig
 from tractor.constants import DW_TIME_OFFSET, MISSED_REPLY, SPEED_OF_LIGHT, TIMESYNC_SCALE
-from tractor.sources import LogSource, save_records
 from tractor.tracking.tracker import Tracker
 from tractor.types import AnchorCoordinates, AnchorMessage, TrackerReport
 
@@ -131,15 +130,3 @@ def test_gap_restarts_track():
     est = tr.process(make_report(40, (8.0, 6.0)))   # 2 s later, somewhere else
     assert est is not None and est.restarted
     assert (est.x, est.y) == pytest.approx((8.0, 6.0), abs=0.01)
-
-
-# ---------------------------------------------------------------- record / replay
-
-def test_save_and_replay_give_same_estimates(tmp_path):
-    rng = np.random.default_rng(2)
-    recs = [make_report(k, circle(k * 0.1)[0], rng, 0.05) for k in range(50)]
-    path = tmp_path / "run.jsonl"
-    live = list(Tracker(ANCHORS).run(save_records(recs, path)))
-    replay = list(Tracker(ANCHORS).run(LogSource(path).range_records()))
-    assert len(live) == len(replay) == 50
-    assert [(e.x, e.y) for e in live] == [(e.x, e.y) for e in replay]

@@ -34,13 +34,6 @@ from tractor.types import (AnchorMessage, CalMessage, CalReport, Survey, SurveyS
 import binascii, struct
 from serial.tools import list_ports
 
-import dataclasses
-import json
-from pathlib import Path
-from typing import Iterable, Iterator, Protocol
-
-from tractor.types import AnchorCalRaw, AnchorMessage, TrackerReport
-
 
 class DataSource(Protocol):
     """Anything that can supply raw calibration survey samples or range records.

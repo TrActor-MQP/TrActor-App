@@ -7,15 +7,15 @@ At startup the four anchors range to EACH OTHER (the "survey"). From the six
 anchor-to-anchor distances this package works out where the anchors stand,
 so nobody has to tape-measure the stage.
 
-Everything lives in calibrate.py: raw samples -> meters (via twr.py),
+Everything lives in calibrate.py: Survey -> meters (via twr.py),
 storing the survey, outlier removal, MDS + least-squares solve, validation,
 and saving / loading the layout TOML.
 
 Public functions (re-exported here):
-    calibrate(samples, config)            -> CalibrationResult
+    calibrate(survey, config)             -> CalibrationResult
     calibrate_from_source(source, config, survey_path, layout_path) -> CalibrationResult
     save_layout(layout, path) / load_layout(path)
-    save_survey(samples, path, config) / load_survey(path)
+    save_survey(survey, path, config) / load_survey(path) -> Survey
 """
 
 from tractor.calibration.calibrate import (

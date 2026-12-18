@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import json
 import math
 
 import numpy as np
@@ -12,11 +13,9 @@ from tractor.calibration import calibrate, calibrate_from_source, load_layout, l
 from tractor.calibration.calibrate import align, classical_mds, signed_area, survey_distances
 from tractor.config import TractorConfig
 from tractor.constants import ANCHOR_IDS, DW_TIME_OFFSET, MISSED_REPLY, SPEED_OF_LIGHT
-from tractor.types import AnchorCalRaw
+from tractor.types import AnchorMessage, CalMessage, CalReport, Survey, SurveySummary
 
 TRUE = {"MA": (0.0, 0.0), "A1": (15.0, 0.0), "A2": (15.0, 12.0), "A3": (0.0, 12.0)}
-FIELDS = [f.name for f in dataclasses.fields(AnchorCalRaw)]  # pair1A, pair1B, ...
-PAIRS = [("MA", "A1"), ("MA", "A2"), ("MA", "A3"), ("A1", "A2"), ("A1", "A3"), ("A2", "A3")]
 TREPLY = 200_000.0
 
 
@@ -25,20 +24,54 @@ def ticks_for(d: float) -> float:
     return TREPLY + 2 * d / (DW_TIME_OFFSET * SPEED_OF_LIGHT)
 
 
-def make_survey(n=20, noise=0.02, seed=0, layout=TRUE, bias=None):
-    """n AnchorCalRaw samples; ``bias`` = {(init, reply): extra meters}."""
+def make_survey(n=20, noise=0.02, seed=0, layout=TRUE, bias=None) -> Survey:
+    """A complete Survey of n rounds; ``bias`` = {(init, reply): extra meters}.
+
+    Each round holds one CalMessage per initiator (ANCHOR_IDS order), each
+    ranging to the other three anchors, as the firmware sends it.
+    """
     rng = np.random.default_rng(seed)
     bias = bias or {}
-    samples = []
-    for _ in range(n):
-        fields = {}
-        for k, (a, b) in enumerate(PAIRS):
-            true_d = math.dist(layout[a], layout[b])
-            for name, (i, r) in zip(FIELDS[2 * k:2 * k + 2], ((a, b), (b, a))):
-                d = true_d + rng.normal(0, noise) + bias.get((i, r), 0.0)
-                fields[name] = (i, r, ticks_for(d), TREPLY, 0.0)
-        samples.append(AnchorCalRaw(**fields))
-    return samples
+    reports = []
+    for k in range(n):
+        calData = []
+        for init in ANCHOR_IDS:
+            replies = []
+            for reply in ANCHOR_IDS:
+                if reply == init:
+                    continue
+                d = math.dist(layout[init], layout[reply]) + rng.normal(0, noise) + bias.get((init, reply), 0.0)
+                replies.append(AnchorMessage(reply, ticks_for(d), TREPLY, 0.0))
+            calData.append(CalMessage(init, k, *replies))
+        reports.append(CalReport(round=k, calData=tuple(calData)))
+    summary = SurveySummary(
+        expected=len(ANCHOR_IDS) * n,
+        sent=len(ANCHOR_IDS) * n,
+        nPerInitiator=n,
+        framesByInitiator={a: n for a in ANCHOR_IDS},
+        gaps=0,
+        doneReceived=True,
+    )
+    return Survey(reports=tuple(reports), summary=summary)
+
+
+def set_tround1(survey: Survey, init: str, reply: str, tround1: float, rounds=None) -> Survey:
+    """Copy of ``survey`` with the init->reply exchange's tround1 replaced (in ``rounds``, or all)."""
+    reports = []
+    for report in survey.reports:
+        if rounds is None or report.round in rounds:
+            msgs = []
+            for m in report.calData:
+                if m.initAnchor == init:
+                    m = dataclasses.replace(m, **{
+                        f: dataclasses.replace(getattr(m, f), tround1=tround1)
+                        for f in ("anchor1", "anchor2", "anchor3")
+                        if getattr(m, f).anchorName == reply
+                    })
+                msgs.append(m)
+            report = dataclasses.replace(report, calData=tuple(msgs))
+        reports.append(report)
+    return dataclasses.replace(survey, reports=tuple(reports))
 
 
 def test_conversion_round_trip():
@@ -56,10 +89,10 @@ def test_antenna_delay_subtracted():
 
 
 def test_missed_reply_skipped():
-    s = make_survey(n=1, noise=0.0)[0]
-    s = dataclasses.replace(s, pair1A=("MA", "A1", MISSED_REPLY, TREPLY, 0.0))
-    directed = survey_distances([s], TractorConfig().ranging)
+    s = set_tround1(make_survey(n=1, noise=0.0), "MA", "A1", MISSED_REPLY)
+    directed = survey_distances(s, TractorConfig().ranging)
     assert ("MA", "A1") not in directed
+    assert ("A1", "MA") in directed
 
 
 def test_mds_and_align_recover_rectangle():
@@ -81,14 +114,8 @@ def test_calibrate_clean_survey():
 
 
 def test_outliers_removed():
-    samples = make_survey(n=30)
     # Replace a few MA->A2 readings with a reflection 2 m long.
-    bad = []
-    for i, s in enumerate(samples):
-        if i % 10 == 0:
-            init, reply, tr, trep, ts = s.pair2A
-            s = dataclasses.replace(s, pair2A=(init, reply, ticks_for(math.hypot(15, 12) + 2.0), trep, ts))
-        bad.append(s)
+    bad = set_tround1(make_survey(n=30), "MA", "A2", ticks_for(math.hypot(15, 12) + 2.0), rounds={0, 10, 20})
     result = calibrate(bad)
     assert result.finished, result.reasons
     ma_a2 = next(p for p in result.pairDistances if (p.anchorA, p.anchorB) == ("MA", "A2"))
@@ -121,25 +148,57 @@ def test_too_few_samples_fails():
 
 
 def test_survey_store_and_replay(tmp_path):
-    samples = make_survey(n=12)
+    survey = make_survey(n=12)
     path = tmp_path / "surveys" / "s1.json"
-    directed = save_survey(samples, path)
-    assert load_survey(path) == samples
+    directed = save_survey(survey, path)
+    assert load_survey(path) == survey
     assert len(directed[("MA", "A1")]) == 12
+    # the replayed survey calibrates exactly like the original
+    assert calibrate(load_survey(path)).coords == calibrate(survey).coords
+
+
+def test_survey_file_shows_every_round_per_anchor(tmp_path):
+    survey = set_tround1(make_survey(n=5, noise=0.0), "A1", "A3", MISSED_REPLY, rounds={2})
+    path = tmp_path / "s.json"
+    save_survey(survey, path)
+    by_anchor = json.loads(path.read_text(encoding="utf-8"))["by_anchor"]
+    assert list(by_anchor) == list(ANCHOR_IDS)
+    for init, rows in by_anchor.items():
+        assert [r["round"] for r in rows] == list(range(5))
+        assert set(rows[0]) == {"round", "seq"} | (set(ANCHOR_IDS) - {init})
+    assert by_anchor["A1"][0]["MA"] == pytest.approx(15.0, abs=1e-3)
+    assert by_anchor["A1"][2]["A3"] is None
+
+
+def test_load_survey_rejects_other_files(tmp_path):
+    path = tmp_path / "not_a_survey.json"
+    path.write_text(json.dumps({"raw": []}), encoding="utf-8")
+    with pytest.raises(ValueError):
+        load_survey(path)
+
+
+class FakeSource:
+    def __init__(self, survey):
+        self.survey = survey
+
+    def run_survey(self):
+        return self.survey
+
+    def range_records(self):
+        return iter(())
 
 
 def test_calibrate_from_source_stores_everything(tmp_path):
-    class FakeSource:
-        def cal_samples(self):
-            return iter(make_survey())
-
-        def range_records(self):
-            return iter(())
-
     survey, anchors = tmp_path / "survey.json", tmp_path / "anchors.toml"
-    result = calibrate_from_source(FakeSource(), survey_path=survey, layout_path=anchors)
+    result = calibrate_from_source(FakeSource(make_survey()), survey_path=survey, layout_path=anchors)
     assert result.finished
     assert survey.exists()
     loaded = load_layout(anchors)
     for a in ANCHOR_IDS:
         assert loaded.xy(a) == pytest.approx(result.coords.xy(a))
+
+
+def test_calibrate_from_source_raises_if_survey_stopped(tmp_path):
+    with pytest.raises(RuntimeError):
+        calibrate_from_source(FakeSource(None), survey_path=tmp_path / "s.json")
+    assert not (tmp_path / "s.json").exists()

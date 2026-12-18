@@ -3,7 +3,7 @@
 
 """Anchor self-calibration: the whole pipeline in one file.
 
-    DataSource.cal_samples()                      raw survey (AnchorCalRaw)
+    DataSource.run_survey()                       one whole Survey (CalReports + SurveySummary)
         -> survey_distances   (0) convert every exchange to meters (twr.py),
                                   grouped by direction (a->b and b->a)
         -> save_survey            optional: store raw + converted data to JSON
@@ -57,21 +57,15 @@ from collections import defaultdict
 from datetime import datetime, timezone
 from itertools import combinations
 from pathlib import Path
-from typing import Iterable
-import numpy as np
-import matplotlib.pyplot as plt
-from sklearn import manifold
-from sklearn.datasets import load_digits
-from sklearn.manifold import MDS
-
 import numpy as np
 from scipy.optimize import least_squares
 
 from tractor.config import CalibrationConfig, RangingConfig, TractorConfig
 from tractor.constants import ANCHOR_IDS
 from tractor.sources import DataSource
-from tractor.twr import cal_exchanges, message_distance_m
-from tractor.types import CalibrationResult, CalMessage, AnchorCalCleaned, AnchorCoordinates, Survey
+from tractor.twr import message_distance_m, survey_exchanges
+from tractor.types import (AnchorCalCleaned, AnchorCoordinates, AnchorMessage, CalibrationResult,
+                           CalMessage, CalReport, Survey, SurveySummary)
 
 DirectedDistances = dict[tuple[str, str], list[float]]
 """Raw range samples grouped by anchor-tag pair.
@@ -97,11 +91,11 @@ MAD measured the how spread out numbers are around the median, more robust to ou
 
 
 def survey_distances(
-    samples: Iterable[CalMessage],
+    survey: Survey,
     ranging: RangingConfig,
     anchor_ids: tuple[str, ...] = ANCHOR_IDS,
 ) -> DirectedDistances:
-    """Convert raw survey samples into distances (m), grouped by direction.
+    """Convert a whole survey into distances (m), grouped by direction.
 
     Each exchange's pair antenna delay (initiator + responder, from config) is
     subtracted. No height correction: the survey assumes all anchor antennas
@@ -112,22 +106,21 @@ def survey_distances(
     delays = ranging.antenna_delay_m
     # initializes dictionary for each anchor pair and distances in meters
     out: DirectedDistances = defaultdict(list)
-    for raw in samples:
-        for init, reply, msg in cal_exchanges(raw):
-            # if either anchor is unknown or the same, skip it
-            if init not in anchor_ids or reply not in anchor_ids or init == reply:
-                continue
-            # convert the message to a distance in meters, subtracting the hardware delay
-            d = message_distance_m(msg, delays.get(init, 0.0) + delays.get(reply, 0.0))
-            # skip if the distance is none, infinity, or NaN
-            # TODO: make it throw a missed achor error if not done already
-            if d is None or not math.isfinite(d):
-                continue
-            # append distance to out dictionary for the anchor pair
-            out[(init, reply)].append(d)
+    for init, reply, msg in survey_exchanges(survey):
+        # if either anchor is unknown or the same, skip it
+        if init not in anchor_ids or reply not in anchor_ids or init == reply:
+            continue
+        # convert the message to a distance in meters, subtracting the hardware delay
+        d = message_distance_m(msg, delays.get(init, 0.0) + delays.get(reply, 0.0))
+        # skip if the distance is none, infinity, or NaN
+        # TODO: make it throw a missed achor error if not done already
+        if d is None or not math.isfinite(d):
+            continue
+        # append distance to out dictionary for the anchor pair
+        out[(init, reply)].append(d)
     return dict(out)
 
-# debug help: print(survey_summary(survey_distances(samples, config.ranging, anchor_ids)))
+# debug help: print(survey_summary(survey_distances(survey, config.ranging, anchor_ids)))
 # prints relevant survey info
 def survey_summary(directed: DirectedDistances) -> str:
     """Prints relevant survey info.
@@ -148,11 +141,37 @@ def survey_summary(directed: DirectedDistances) -> str:
 # Printing and saving functions for testing and debugging, not part of the calibration pipeline.
 # ---------------------------------------------------------------------------
 
-_SURVEY_FORMAT = 1
+def rounds_by_anchor(
+    survey: Survey, ranging: RangingConfig, anchor_ids: tuple[str, ...] = ANCHOR_IDS
+) -> dict[str, list[dict]]:
+    """Debug view: every round of every initiating anchor, converted to meters.
+
+    Example::
+
+        {"A1": [{"round": 0, "seq": 0, "A2": 12.001, "A3": 19.21, "MA": 15.0},
+                {"round": 1, "seq": 1, "A2": 11.998, "A3": None,  "MA": 15.01}, ...],
+         "A2": [...], ...}
+
+    A responder is None when its reply was missed. Antenna delays from
+    ``ranging`` are subtracted, as in ``survey_distances``. Initiators are
+    listed in ``anchor_ids`` order, then any unknown ones.
+    """
+    delays = ranging.antenna_delay_m
+    out: dict[str, list[dict]] = {a: [] for a in anchor_ids}
+    for report in survey.reports:
+        for msg in report.calData:
+            row: dict = {"round": report.round, "seq": msg.sequenceNumber}
+            for reply in (msg.anchor1, msg.anchor2, msg.anchor3):
+                d = message_distance_m(
+                    reply, delays.get(msg.initAnchor, 0.0) + delays.get(reply.anchorName, 0.0)
+                )
+                row[reply.anchorName] = None if d is None else round(d, 4)
+            out.setdefault(msg.initAnchor, []).append(row)
+    return out
 
 
 def save_survey(
-    samples: Iterable[CalMessage],
+    survey: Survey,
     path: str | Path,
     config: TractorConfig | None = None,
     anchor_ids: tuple[str, ...] = ANCHOR_IDS,
@@ -160,25 +179,32 @@ def save_survey(
     """Write one survey to a JSON file and return its converted distances.
 
     The file holds:
-        * ``raw``: every AnchorCalRaw exactly as received, so the survey can be
-          re-calibrated later with different antenna delays or thresholds
-          (``calibrate(load_survey(path), new_config)``),
-        * ``distances_m``: the converted per-direction distances, keyed
-          "MA->A1", for plotting / the hardware check,
-        * the antenna delays used for that conversion and a UTC timestamp.
+        * ``summary`` + ``reports``: the whole Survey exactly as received
+          (nested like the dataclasses), so it can be re-calibrated later with
+          different antenna delays or thresholds:
+          ``calibrate(load_survey(path), new_config)``.
+        * ``by_anchor``: debug only. For each initiating anchor, every round
+          in order with the distance (m) to each responder (see
+          ``rounds_by_anchor``).
+        * ``distances_m``: debug only. The converted per-direction distances,
+          keyed "MA->A1", for plotting / the hardware check.
+        * the antenna delays used for both debug sections and a UTC timestamp.
+
+    ``load_survey`` reads only ``summary`` and ``reports``; the debug sections
+    are recomputed from them, never read back.
 
     Overwrites ``path``; creates parent folders.
     """
     config = config or TractorConfig()
-    samples = list(samples)
-    directed = survey_distances(samples, config.ranging, anchor_ids)
+    directed = survey_distances(survey, config.ranging, anchor_ids)
     doc = {
-        "format": _SURVEY_FORMAT,
         "saved_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "anchor_ids": list(anchor_ids),
         "antenna_delay_m": dict(config.ranging.antenna_delay_m),
+        "summary": dataclasses.asdict(survey.summary),
+        "by_anchor": rounds_by_anchor(survey, config.ranging, anchor_ids),
         "distances_m": {f"{a}->{b}": vals for (a, b), vals in sorted(directed.items())},
-        "raw": [dataclasses.asdict(s) for s in samples],
+        "reports": [dataclasses.asdict(r) for r in survey.reports],
     }
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -186,22 +212,61 @@ def save_survey(
     return directed
 
 
-def load_survey(path: str | Path) -> list[CalMessage]:
-    """Read the raw samples back from a file written by ``save_survey``.
+def _anchor_message(d: dict) -> AnchorMessage:
+    return AnchorMessage(
+        anchorName=str(d["anchorName"]),
+        tround1=float(d["tround1"]),
+        treply1=float(d["treply1"]),
+        timesync=float(d["timesync"]),
+    )
+
+
+def _cal_message(d: dict) -> CalMessage:
+    return CalMessage(
+        initAnchor=str(d["initAnchor"]),
+        sequenceNumber=int(d["sequenceNumber"]),
+        anchor1=_anchor_message(d["anchor1"]),
+        anchor2=_anchor_message(d["anchor2"]),
+        anchor3=_anchor_message(d["anchor3"]),
+    )
+
+
+def _survey_summary(d: dict) -> SurveySummary:
+    return SurveySummary(
+        expected=int(d["expected"]),
+        sent=int(d["sent"]),
+        nPerInitiator=int(d["nPerInitiator"]),
+        framesByInitiator={str(k): int(v) for k, v in d["framesByInitiator"].items()},
+        gaps=int(d["gaps"]),
+        doneReceived=bool(d["doneReceived"]),
+    )
+
+
+def load_survey(path: str | Path) -> Survey:
+    """Read a Survey back from a file written by ``save_survey``.
+
+    Returns the same Survey that was saved, ready for ``calibrate``.
 
     Raises:
-        ValueError: Not a survey file, or a sample with missing/extra fields.
+        ValueError: Not a survey file, or an entry with missing or malformed fields.
     """
     doc = json.loads(Path(path).read_text(encoding="utf-8"))
-    if not isinstance(doc, dict) or doc.get("format") != _SURVEY_FORMAT or "raw" not in doc:
-        raise ValueError(f"{path}: not a calibration survey file (format {_SURVEY_FORMAT})")
-    names = {f.name for f in dataclasses.fields(CalMessage)}
-    samples = []
-    for i, entry in enumerate(doc["raw"]):
-        if set(entry) != names:
-            raise ValueError(f"{path}: sample {i} has fields {sorted(entry)}, expected {sorted(names)}")
-        samples.append(CalMessage(**{k: tuple(v) for k, v in entry.items()}))
-    return samples
+    if not isinstance(doc, dict) or "reports" not in doc or "summary" not in doc:
+        raise ValueError(f"{path}: not a calibration survey file (no 'summary'/'reports')")
+    try:
+        summary = _survey_summary(doc["summary"])
+    except (KeyError, TypeError, ValueError, AttributeError) as e:
+        raise ValueError(f"{path}: bad survey summary ({e!r})") from e
+    reports = []
+    for i, entry in enumerate(doc["reports"]):
+        try:
+            reports.append(CalReport(
+                round=int(entry["round"]),
+                calData=tuple(_cal_message(m) for m in entry["calData"]),
+            ))
+        except (KeyError, TypeError, ValueError, AttributeError) as e:
+            raise ValueError(f"{path}: bad report {i} ({e!r})") from e
+    return Survey(reports=tuple(reports), summary=summary)
 
 
 def load_survey_distances(path: str | Path) -> DirectedDistances:
@@ -507,15 +572,15 @@ def validate(residuals: dict[tuple[str, str], float], cfg: CalibrationConfig) ->
 
 
 def calibrate(
-    samples: Iterable[CalMessage],
+    survey: Survey,
     config: TractorConfig | None = None,
     anchor_ids: tuple[str, ...] = ANCHOR_IDS,
 ) -> CalibrationResult:
-    """Run the full anchor calibration on one survey's raw samples."""
+    """Run the full anchor calibration on one whole survey."""
     config = config or TractorConfig()
     cfg = config.calibration
 
-    directed = survey_distances(samples, config.ranging, anchor_ids)
+    directed = survey_distances(survey, config.ranging, anchor_ids)
     pairs, warnings, reasons = estimate_pairs(directed, anchor_ids, cfg)
 
     def failed(why: list[str], residuals=None, rms=math.nan, coords=None) -> CalibrationResult:
@@ -555,12 +620,18 @@ def calibrate_from_source(
             so a failed survey can still be inspected.
         layout_path: If given AND calibration succeeds, the anchor positions
             are written here (TOML, see ``save_layout``) for tracking.
+
+    Raises:
+        RuntimeError: The survey was stopped before it finished (``run_survey``
+            returned None), so there is nothing to calibrate.
     """
     config = config or TractorConfig()
-    samples = list(source.to_cal_message())
+    survey = source.run_survey()
+    if survey is None:
+        raise RuntimeError("Calibration survey was stopped before it finished; nothing to calibrate")
     if survey_path is not None:
-        save_survey(samples, survey_path, config, anchor_ids)
-    result = calibrate(samples, config, anchor_ids)
+        save_survey(survey, survey_path, config, anchor_ids)
+    result = calibrate(survey, config, anchor_ids)
     if result.finished and layout_path is not None and result.coords is not None:
         save_layout(result.coords, layout_path)
     return result

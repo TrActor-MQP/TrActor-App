@@ -4,7 +4,6 @@
 # THIS SHOULD BE THE ONLY FILE DOING CONVERSION FROM TWR TO METERS
 
 from __future__ import annotations
-import dataclasses
 import math
 
 from tractor.config import RangingConfig

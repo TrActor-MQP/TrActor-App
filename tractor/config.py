@@ -27,7 +27,7 @@ tuned on the simulator and are a reasonable starting point.
 Example usage::
 
     config = load_config("config.toml")
-    result = calibrate(samples, config)
+    result = calibrate(survey, config)
     tracker = Tracker(result.layout, config)
 """
 
