@@ -108,6 +108,7 @@ def survey_distances(
     out: DirectedDistances = defaultdict(list)
     for init, reply, msg in survey_exchanges(survey):
         # if either anchor is unknown or the same, skip it
+        # TODO(test): untested - no test feeds an exchange naming an anchor outside anchor_ids (or init == reply)
         if init not in anchor_ids or reply not in anchor_ids or init == reply:
             continue
         # convert the message to a distance in meters, subtracting the hardware delay
@@ -122,6 +123,7 @@ def survey_distances(
 
 # debug help: print(survey_summary(survey_distances(survey, config.ranging, anchor_ids)))
 # prints relevant survey info
+# TODO(test): untested - survey_summary is never called by any test
 def survey_summary(directed: DirectedDistances) -> str:
     """Prints relevant survey info.
     One line per direction: n, mean, std, min, max (for the hardware check).
@@ -253,6 +255,8 @@ def load_survey(path: str | Path) -> Survey:
     doc = json.loads(Path(path).read_text(encoding="utf-8"))
     if not isinstance(doc, dict) or "reports" not in doc or "summary" not in doc:
         raise ValueError(f"{path}: not a calibration survey file (no 'summary'/'reports')")
+    # TODO(test): untested - the "bad survey summary" and "bad report" errors below
+    # (only the "not a calibration survey file" error above is tested)
     try:
         summary = _survey_summary(doc["summary"])
     except (KeyError, TypeError, ValueError, AttributeError) as e:
@@ -269,6 +273,7 @@ def load_survey(path: str | Path) -> Survey:
     return Survey(reports=tuple(reports), summary=summary)
 
 
+# TODO(test): untested - load_survey_distances is never called by any test
 def load_survey_distances(path: str | Path) -> DirectedDistances:
     """Read the stored converted distances from a ``save_survey`` file."""
     doc = json.loads(Path(path).read_text(encoding="utf-8"))
@@ -353,6 +358,8 @@ def estimate_pairs(
                     f"(possible blocked line of sight)"
                 )
         else:
+            # TODO(test): untested - a pair where only ONE direction has enough samples
+            # (pair still solved from that direction, direction_gap_m = NaN)
             gap = math.nan
         # append the cleaned pair to the list of pairs, with the mean distance, standard deviation, number of used samples, 
         # number of rejected samples, and the gap between directions
@@ -379,6 +386,10 @@ def check_pairs(pairs: list[AnchorCalCleaned], anchor_ids: tuple[str, ...], cfg:
     Returns:
         Reasons the pairs can't be solved (empty list = OK).
     """
+    # TODO(test): untested - no test makes check_pairs fail. Needs tests for a missing
+    # pair, a non-positive distance, and a triangle that doesn't close. Through
+    # calibrate() a missing pair is caught earlier by estimate_pairs, so test this
+    # function directly.
     reasons: list[str] = []
     ## Checks positive and present distances
     # build a dict of distances to use for each pair
@@ -469,6 +480,7 @@ def align(X: np.ndarray, winding: str = "ccw") -> np.ndarray:
     Raises:
         ValueError: winding is not "ccw" or "cw".
     """
+    # TODO(test): untested - an invalid winding raising ValueError
     if winding not in ("ccw", "cw"):
         raise ValueError(f"winding must be 'ccw' or 'cw', got {winding!r}")
     Y = np.asarray(X, dtype=float) - X[0]
@@ -534,6 +546,8 @@ def solve_layout(
             f"Anchors are almost in a line (flatness {flatness:.3f} < "
             f"{cfg.min_flatness_ratio}); spread them out and re-run"
         ]
+    # TODO(test): untested - full calibration with winding = "cw" (only align() alone
+    # is tested with "cw"; every calibrate() test uses the default "ccw")
     X = align(X, cfg.winding)
     X = refine(X, pairs, anchor_ids, cfg.outlier_sigma_floor_m)
     X = align(X, cfg.winding)
@@ -558,6 +572,9 @@ def validate(residuals: dict[tuple[str, str], float], cfg: CalibrationConfig) ->
         (rms residual in m, reasons). Fails if the RMS exceeds
         ``max_rms_residual_m`` or any single pair exceeds ``max_pair_residual_m``.
     """
+    # TODO(test): partly untested - test_bad_pair_fails_validation only checks that
+    # validation fails, not WHICH check fired (RMS limit vs single-pair limit).
+    # The "No residuals" branch is also untested.
     if not residuals:
         return math.nan, ["No residuals to validate"]
     r = np.array(list(residuals.values()))
@@ -676,6 +693,9 @@ def load_layout(path: str | Path, anchor_ids: tuple[str, ...] = ANCHOR_IDS) -> A
             that isn't two numbers, or the frame convention broken (MA must be
             at (0, 0) and A1 must have y = 0).
     """
+    # TODO(test): untested - none of the error checks below (missing [anchors] table,
+    # missing/unknown anchors, a position that isn't [x, y], MA not at the origin,
+    # A1 off the x axis). Only the successful save -> load round trip is tested.
     with open(path, "rb") as f:
         data = tomllib.load(f)
     table = data.get("anchors")
