@@ -1,5 +1,14 @@
 # Author: Delia Jasper
-# Updated: 2026-11-11
+# Updated: 2026-12-20
+
+"""Data containers passed between stages.
+
+UsbSource (sources.py) builds the raw ones (AnchorMessage, CalMessage,
+CalReport, Survey, TrackerReport) from USB frames; calibration and tracking
+produce the results (AnchorCalCleaned, AnchorCoordinates, CalibrationResult,
+PositionEstimate). Raw types hold DW3000 time units, never meters: twr.py is
+the only place they are turned into distances.
+"""
 
 from __future__ import annotations
 
@@ -7,26 +16,52 @@ from dataclasses import dataclass
 
 import numpy as np
 
-# BASIC DATA TYPES
+# ---------------------------------------------------------------------------
+# Raw measurements (from the master anchor)
+# ---------------------------------------------------------------------------
 
 @dataclass(frozen=True)
-class AnchorMessage: # TODO: figure out what wearableIDs look like
-    anchorName: str # MA, A1, A2, A3
+class AnchorMessage:
+    """One single-sided two-way-ranging exchange with one responder.
+
+    Attributes:
+        anchorName: The responding anchor ("MA", "A1", "A2", "A3"), or its
+            address in hex if it isn't a known anchor (UsbSource.name).
+        tround1: Initiator's time from sending the poll to receiving the
+            reply, in DW3000 time units. MISSED_REPLY (0xFFFFFFFF) means the
+            reply was missed and the entry must be skipped.
+        treply1: Responder's time from receiving the poll to sending the
+            reply, in DW3000 time units (on the responder's clock).
+        timesync: Raw clock-offset reading (signed 16-bit); / 2^26 gives the
+            rate difference between the two radios' clocks.
+    """
+    anchorName: str
     tround1: float
     treply1: float
     timesync: float
 
-# may not be needed
+# Not used anywhere yet: a wearable's identity, IMU and battery all arrive in
+# TrackerReport, and device IDs are kept in UsbSource.wearableIds.
 @dataclass(frozen=True)
 class WearableAttributes:
     uniqueID: str
-    accelX: float # axis will likely change
-    accelY: float # axis will likely change
-    gyroZ: float # axis will likely change
+    accelX: float
+    accelY: float
+    gyroZ: float
     batteryLevel: int
 
 @dataclass(frozen=True)
 class CalMessage:
+    """One SURVEY RAW frame: one anchor ranging to the other three.
+
+    Attributes:
+        initAnchor: The initiating anchor ("MA", "A1", ...).
+        sequenceNumber: The initiator's own radio sequence number. It starts
+            anywhere and goes up by 2 per exchange, so it is NOT a round
+            number and can't match frames from different initiators.
+        anchor1, anchor2, anchor3: The three responders, in the order the
+            frame lists them.
+    """
     initAnchor: str
     sequenceNumber: int
     anchor1: AnchorMessage
@@ -95,18 +130,31 @@ class Survey:
 
 @dataclass(frozen=True)
 class TrackerReport:
-    """Everything one wearable reported in one TDMA message (USB message 0x84).
+    """Everything one wearable reported in one superframe (USB RANGE RECORD, 0x84).
+
+    The ranges and the IMU arrive together, so the tracker uses one report
+    for one EKF step (predict, then one joint correction).
+
+    Attributes:
+        superframe: u16 from the master anchor, +1 per 100 ms superframe,
+            wraps 65535 -> 0. The tracker's only clock (dt comes from it).
+        wearableName: "W1", "W2", ... (constants.wearable_name).
+        anchors: One AnchorMessage per anchor, in firmware order A1, A2, A3,
+            MA. A missed reply has tround1 == MISSED_REPLY.
+        imu: (accelX, accelY, gyroZ) in the floor plane, SI units (m/s^2,
+            m/s^2, rad/s): the EKF's IMU measurement. Same order as the RANGE
+            RECORD (TWR R2, bytes 58-63), which names them by board axes
+            (Y up): Accel X, Accel Z, Gyro Y. Which way is "forward" on the
+            belt is mapped in tracker.imu_from_report.
+        mag: (magX, magY, magZ) in milligauss. Not used yet.
+        battery: Percent; 0xFF = unknown.
     """
-    superframe: int  # u16 from the master anchor, +1 per 100 ms, wraps 65535 -> 0
-    wearableName: str  # "W1", "W2", ... (constants.wearable_name)
-    anchors: tuple[AnchorMessage, AnchorMessage, AnchorMessage, AnchorMessage]  # A1, A2, A3, MA
-    # Board axes (Y up, Z forward, X right). The firmware sends only accel X, accel Z
-    # and gyro Y (the ones that matter for walking on a flat stage); the axes it
-    # doesn't send are NaN.
-    accel: tuple[float, float, float]  # (x, y, z) m/s^2, y = NaN
-    gyro: tuple[float, float, float]   # (x, y, z) rad/s, x and z = NaN
-    mag: tuple[float, float, float]    # magX, magY, magZ in milligauss
-    battery: int  # percent, 0xFF = unknown
+    superframe: int
+    wearableName: str
+    anchors: tuple[AnchorMessage, AnchorMessage, AnchorMessage, AnchorMessage]
+    imu: tuple[float, float, float]
+    mag: tuple[float, float, float]
+    battery: int
 
 
 # ---------------------------------------------------------------------------
@@ -140,10 +188,20 @@ class AnchorCalCleaned:
 
 @dataclass(frozen=True)
 class AnchorCoordinates:
-    """2D anchor positions 
+    """2D anchor positions in meters: the frame every tracked position is in.
 
-    ``relativePositions`` maps an anchor ID to its (x, y). After calibration MA is at
-    (0, 0).
+    ``relativePositions`` maps an anchor ID to its (x, y). From calibration or
+    ``load_layout``, MA is at (0, 0) and A1 is on the +x axis (y = 0); the
+    other two have y > 0 when ``winding`` is "ccw". Produced by
+    ``calibrate`` (CalibrationResult.coords), stored with ``save_layout``.
+
+    TODO(frame): "the other two have y > 0 when winding is ccw" is only true
+    for walk-order formations with MA/A1 on adjacent corners. Under the show
+    frame (FRAME PLAN, calibration/calibrate.py) this becomes: positions are
+    in the SHOW's frame, MA at the origin mark, A1 on the +x stage edge, and
+    every anchor inside the stage rectangle (0 <= x <= W, 0 <= y <= D).
+    Consider carrying the show id here (or in a wrapper) so a layout from one
+    show can't be handed to a Tracker for another.
     """
     relativePositions: dict[str, tuple[float, float]]
 
@@ -173,6 +231,9 @@ class CalibrationResult:
         rms_residual_m: RMS of ``residuals`` (NaN if solving never ran).
         warnings: Non-fatal problems to show the user.
         reasons: Why calibration failed (empty if finished).
+
+    TODO(frame): add which show / setup this result is for, so the app can
+    file it under that show (see calibrate_from_source).
     """
     finished: bool
     coords: AnchorCoordinates | None
@@ -189,13 +250,24 @@ class CalibrationResult:
 
 @dataclass(frozen=True)
 class PositionEstimate:
-    """The filter's estimate for one wearable after one superframe.
+    """The filter's estimate for one wearable after one superframe (Tracker.process).
+
+    Attributes:
+        wearable: Wearable name ("W1", ...).
+        superframe: The superframe of the TrackerReport this estimate used.
+        x, y: Position in meters, in the AnchorCoordinates frame.
+        theta: Heading in radians, counter-clockwise from +x, in [-pi, pi].
+            Only meaningful with the IMU on: UWB ranges can't measure heading.
+        anchors_used: Anchors whose range was heard AND accepted (not rejected
+            as NLOS) this superframe.
+        restarted: True if the track was restarted from a fresh fix while
+            processing this report (gap longer than max_gap_s, or lost).
     """
-    wearable: str 
-    superframe: int 
-    x: float 
-    y: float 
+    wearable: str
+    superframe: int
+    x: float
+    y: float
     theta: float
-    anchors_used: tuple[str, ...] 
-    restarted: bool 
-    
+    anchors_used: tuple[str, ...]
+    restarted: bool
+

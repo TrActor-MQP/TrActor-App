@@ -40,6 +40,11 @@ def load_tracker(
         FileNotFoundError / ValueError: from load_config or load_layout, with
             the offending file and key in the message.
     """
+    # TODO(frame): under the show model, the layout comes from the selected
+    # show's ACTIVE setup (latest successful calibration for this load-in),
+    # not a fixed anchors.toml. Take a show (name or folder) instead of
+    # anchors_path, load the show's frame settings (W x D) with it, and have
+    # load_layout check the layout belongs to that show.
     config = load_config(config_path)
     layout = load_layout(anchors_path)
     return Tracker(layout, config)

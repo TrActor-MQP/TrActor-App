@@ -5,6 +5,8 @@
 # Convention (same as calibration): MA is the origin, A1 lies on the +x axis
 # (y = 0), and A2 / A3 have y > 0. Measure floor distances from the point
 # directly below each anchor's antenna.
+# TODO(frame): under the show frame, measure from the show's origin mark (MA)
+# along the +x stage edge (A1); the file will also need the show id.
 # When looking at hardware:
 # run python scripts/hw_test.py static --port COM5 --truth 4.0 3.0 --seconds 30
 # REPLACE THESE EXAMPLE VALUES with your measurements.

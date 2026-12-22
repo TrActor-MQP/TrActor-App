@@ -29,21 +29,22 @@ def make_msg(anchor: str, d: float | None, timesync: float = 0.0) -> AnchorMessa
 
 
 def make_report(sf, pos, rng=None, noise=0.0, missed=(), wearable="W1",
-                accel=(0.0, 0.0, 9.81), gyro=(0.0, 0.0, 0.0)) -> TrackerReport:
+                imu=(0.0, 0.0, 0.0)) -> TrackerReport:
     msgs = []
     for a in ANCHORS.ids:
         d = float(np.linalg.norm(np.asarray(pos) - ANCHORS.xy(a)))
         if rng is not None:
             d += rng.normal(0, noise)
         msgs.append(make_msg(a, None if a in missed else d))
-    return TrackerReport(sf % 65536, wearable, tuple(msgs), accel, gyro, (0.0, 0.0, 0.0), 100)  # type: ignore[arg-type]
+    return TrackerReport(sf % 65536, wearable, tuple(msgs), imu, (0.0, 0.0, 0.0), 100)  # type: ignore[arg-type]
 
 
 def circle(t, R=2.0, v=1.0):
+    """Position and body-frame IMU (accelX, accelY, gyroZ) walking a circle."""
     w = v / R
     phi = w * t
     pos = np.array([5.0, 4.0]) + R * np.array([np.cos(phi), np.sin(phi)])
-    return pos, (0.0, v**2 / R, 9.81), (0.0, 0.0, w)
+    return pos, (0.0, v**2 / R, w)
 
 
 # ---------------------------------------------------------------- twr
@@ -105,9 +106,9 @@ def test_walking_circle_with_drops_and_wrap(use_imu):
     for k in range(300):
         if rng.random() < 0.2 and k > 5:
             continue                                # dropped superframe
-        pos, accel, gyro = circle(k * 0.1)
+        pos, imu = circle(k * 0.1)
         missed = ("A2",) if rng.random() < 0.1 else ()
-        est = tr.process(make_report(start + k, pos, rng, 0.05, missed, accel=accel, gyro=gyro))
+        est = tr.process(make_report(start + k, pos, rng, 0.05, missed, imu=imu))
         if est is not None and k >= 30:
             errs.append(np.hypot(est.x - pos[0], est.y - pos[1]))
     assert np.sqrt(np.mean(np.square(errs))) < 0.05

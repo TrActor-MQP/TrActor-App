@@ -1,16 +1,23 @@
 # Author: Delia Jasper
-# Updated: 2026-11-11
+# Updated: 2026-12-20
 
-"""Where raw data comes from: one interface, several plug-ins.
+"""Where raw data comes from: the master anchor over USB-C.
 
 All hardware data reaches the desktop app over USB-C from the master anchor.
 The calibration and tracking code never talk to USB directly. They ask a
-``DataSource`` for survey samples or range records, so the same code runs on:
+``DataSource`` for a Survey or for TrackerReports, so anything that
+implements that interface (today only ``UsbSource``; tests use UsbSource on
+a fake serial port, tests/usb_fakes.py) can feed them.
 
-    * ``UsbSource``    - the real master anchor. Message layouts follow the
-                         firmware's PACKETS sheet ("Server (USB-C)", rev 09) as
-                         recorded in tests/fixtures/usb_samples.json.
+``UsbSource`` - the real master anchor. Message layouts follow the PACKETS
+sheet ("Server (USB-C)" tab, rev 09) as recorded in
+tests/fixtures/usb_samples.json. Per that fixture these layouts are still
+PROPOSED, not yet sent by the firmware: re-check them when it is.
 
+Wire format (both directions):
+    COBS( type u8 | payload length u16 LE | payload | CRC-16/CCITT-FALSE u16 LE ) 0x00
+The CRC covers type + length + payload (binascii.crc_hqx(buf, 0xFFFF)).
+All multi-byte fields are little-endian.
 """
 
 from __future__ import annotations
@@ -36,10 +43,11 @@ from serial.tools import list_ports
 
 
 class DataSource(Protocol):
-    """Anything that can supply raw calibration survey samples or range records.
+    """Anything that can supply a calibration Survey or a stream of TrackerReports.
 
-    Interface used to define all types of DataSources. Not used directly. Implemented
-    by UsbSource, the main source of measurement data.
+    A typing Protocol (structural interface): it is never instantiated.
+    calibrate_from_source and the tracker accept anything with these methods.
+    Implemented by UsbSource.
     """
 
     def run_survey(self) -> Survey | None:
@@ -60,15 +68,35 @@ class DataSource(Protocol):
         """
         ...
 
-# This part talks to the firmware, likely individual methods for handling each packet type,
-# saving each entry into a log of either calibration samples or range records.
 class UsbSource:
+    """The master anchor on a USB-C serial port (CDC-ACM): frames in, data types out.
 
-    HDR = struct.Struct("<BH")
+    Layers, bottom up:
+        read_frames / send / send_with_ack   COBS framing, CRC, ACK + resend
+        parse_*                              one payload -> plain tuples
+        to_*                                 plain tuples -> types.py objects
+        wait_for_anchors / run_survey / range_records   the DataSource interface
+
+    Bad frames (COBS, CRC or length errors, malformed payloads) are counted in
+    ``badFrames`` and skipped, never raised, so one corrupt frame can't stop a
+    rehearsal. ERROR frames from the master anchor are printed.
+
+    Typical use::
+
+        with UsbSource(UsbSource.find_port(), 115200) as usb:   # baud is ignored
+            usb.wait_for_anchors()
+            survey = usb.run_survey()
+            for report in usb.range_records():
+                ...
+    """
+
+    # Struct layouts (all little-endian). Sizes in the comments are payload bytes.
+    HDR = struct.Struct("<BH")          # frame header: type (u8), payload length (u16)
     CRC = struct.Struct("<H")           # CRC-16/CCITT-FALSE (u16)
     SURVEY_RAW_STRUCT = struct.Struct("<HB" + "HIIh" * 3)     # 39 bytes
-    RANGE_RECORD_STRUCT = struct.Struct("<HH" + "HIIh" * 4 + "6hB")  # 65 bytes
-     # RANGE RECORD 0x84: 4 + 4×12 + 13 = 65 bytes
+    # RANGE RECORD 0x84: head 4 + 4 anchors x 12 + IMU/mag/battery 13 = 65 bytes.
+    # Anchors come in firmware order A1, A2, A3, MA.
+    RANGE_RECORD_STRUCT = struct.Struct("<HH" + "HIIh" * 4 + "6hB")
     RANGE_HEAD = struct.Struct("<HH")    # superframe (u16), wearable address (u16)
     IMU = struct.Struct("<6hB")          # accelX, accelZ, gyroY (raw LSB), magX, magY, magZ (mG) (i16), battery (u8)
     # WEARABLE FOUND 0x83: device ID (u64), assigned address (u16), battery (u8), firmware (u8), rejoin (u8)
@@ -92,7 +120,7 @@ class UsbSource:
     # when SURVEY DONE is lost; otherwise SURVEY DONE says what N was.
     DEFAULT_SURVEY_N = 20
 
-    # Message types 
+    # Message types (0x0_: laptop -> master anchor, 0x8_: master anchor -> laptop)
     START_CALIBRATION = 0x01
     ACK = 0x80
     ANCHORS_READY = 0x81
@@ -176,7 +204,12 @@ class UsbSource:
     # RECEIVING RAW DATA
     # ------------------------------------------------------------------
     def parse_frame(self, raw: bytes):
-        f = cobs.decode(raw) # raw = bytes between two 0x00s, without the 0x00
+        """One COBS-encoded frame (the bytes between two 0x00s) -> (type, payload).
+
+        Raises ProtocolError on a short frame, a length mismatch or a bad CRC,
+        and cobs.DecodeError on broken COBS; read_frames counts both as bad frames.
+        """
+        f = cobs.decode(raw)
         if len(f) < self.HDR.size + self.CRC.size:
             raise ProtocolError(f"short frame ({len(f)} bytes)")
         ftype, length = self.HDR.unpack_from(f, 0) # first 3 bytes
@@ -193,6 +226,7 @@ class UsbSource:
     # ------------------------------------------------------------------
 
     def build_frame(self, ftype: int, payload: bytes = b"") -> bytes:
+        """(type, payload) -> wire bytes: header + payload + CRC, COBS-encoded, 0x00 terminated."""
         f = self.HDR.pack(ftype, len(payload)) + payload
         f += self.CRC.pack(binascii.crc_hqx(f, 0xFFFF))
         return cobs.encode(f) + b"\x00"
@@ -208,7 +242,12 @@ class UsbSource:
     def send_with_ack(self, ftype: int, payload: bytes = b"", tries: int = 3,
                       ack_timeout: float = 0.25,
                       implicit_acks: tuple[int, ...] = ()) -> list[tuple[int, bytes]]:
-        """Send a command and resend it every `ack_timeout` s until it is ACKed (note 6).
+        """Send a command and resend it every `ack_timeout` s until it is ACKed.
+
+        The master anchor ACKs every laptop -> MA command with (acked type,
+        result).
+        HARDWARE CHECK: a resend after a lost ACK reaches the master anchor
+        twice; confirm the firmware ignores a repeated command.
 
         A frame whose type is in `implicit_acks` also counts as an ACK: it means
         the master already acted on the command and only the ACK itself was lost.
@@ -298,7 +337,8 @@ class UsbSource:
 
         ``seq`` is the initiator's own radio sequence number (it starts anywhere
         and goes up by 2 per exchange), NOT a round number: it can't be used to
-        match frames from different initiators. Raises ValueError on a bad length.
+        match frames from different initiators. Raises ProtocolError (a
+        ValueError) on a bad length.
         """
         if len(p) != self.SURVEY_RAW_STRUCT.size:
             raise ProtocolError(f"SURVEY RAW payload is {len(p)} bytes, "
@@ -310,13 +350,15 @@ class UsbSource:
     def parse_range(self, p: bytes):
         """RANGE RECORD payload -> (superframe, wearable address, 4 anchor tuples, IMU, battery).
 
-        Raises ValueError on a bad length.
+        Anchor tuples are (address, tround1, treply1, timesync) in firmware
+        order A1, A2, A3, MA. IMU is the raw (accelX, accelZ, gyroY, magX,
+        magY, magZ) counts. Raises ProtocolError (a ValueError) on a bad length.
         """
         if len(p) != self.RANGE_RECORD_STRUCT.size:
             raise ProtocolError(f"RANGE RECORD payload is {len(p)} bytes, "
                                 f"expected {self.RANGE_RECORD_STRUCT.size}")
         superframe, wearable = self.RANGE_HEAD.unpack_from(p, 0)
-        anchors = list(self.ANCHOR.iter_unpack(p[4:52]))      # 4 tuples, the 4th is the master anchor
+        anchors = list(self.ANCHOR.iter_unpack(p[4:52]))      # 4 tuples: A1, A2, A3, MA
         ax, az, gy, mx, my, mz, battery = self.IMU.unpack_from(p, 52)
         return superframe, wearable, anchors, (ax, az, gy, mx, my, mz), battery
 
@@ -585,14 +627,14 @@ class UsbSource:
         """Convert one parsed RANGE RECORD into a TrackerReport.
 
         IMU readings are converted from raw sensor units to SI: accel
-        (2048 LSB/g) to m/s^2, gyro (16.4 LSB/deg/s) to rad/s, laid out as
-        (x, y, z) board axes with NaN for the axes the firmware doesn't send.
+        (2048 LSB/g) to m/s^2, gyro (16.4 LSB/deg/s) to rad/s, and kept in
+        packet order as TrackerReport.imu = (accelX, accelY, gyroZ). The packet's
+        board-axis names are Accel X, Accel Z, Gyro Y (board Y is up).
         Magnetometer values stay in milligauss.
         """
         ax, az, gy, mx, my, mz = imu
         accel = GRAVITY_MPS2 / ACCEL_LSB_PER_G           # LSB -> m/s^2
         gyro = math.radians(1.0) / GYRO_LSB_PER_DPS      # LSB -> rad/s
-        nan = float("nan")                               # axes the packet doesn't send
         # parse_range always gives exactly 4 entries (A1, A2, A3, MA); unpacking them
         # by name keeps the 4-tuple type TrackerReport.anchors declares.
         # Tround1 == MISSED_REPLY (0xFFFFFFFF) means that anchor's R1 was missed.
@@ -604,8 +646,7 @@ class UsbSource:
             superframe=superframe,
             wearableName=wearable_name(wearable),
             anchors=(a1, a2, a3, ma),
-            accel=(ax * accel, nan, az * accel),
-            gyro=(nan, gy * gyro, nan),
+            imu=(ax * accel, az * accel, gy * gyro),
             mag=(float(mx), float(my), float(mz)),
             battery=battery,  # 0xFF = unknown
         )

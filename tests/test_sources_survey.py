@@ -136,6 +136,7 @@ def test_calibration_recovers_true_layout(scenario, tmp_path):
     assert result.warnings == []
     assert result.rms_residual_m < 0.02
 
+    # TODO(frame): align() will lose its winding argument; update this call.
     # Truth is in its own frame (A1 at the origin); put it in calibration's
     # frame (MA at the origin, A1 on +x, winding from config) to compare.
     truth = SCENARIOS[scenario]["truth"]["anchor_positions_m"]

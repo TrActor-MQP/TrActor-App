@@ -1,14 +1,19 @@
 # Author: Delia Jasper
-# Updated: 2026-11-28
+# Updated: 2026-12-20
 
 """Tracker: one EKF per wearable, fed from raw TrackerReports.
 
 This is the piece the desktop app talks to during a rehearsal. For every
 TrackerReport (one wearable, one superframe) it:
-    1. turns each raw anchor entry into a floor distance (twr.py),
-    2. works out how much time passed from the superframe numbers,
-    3. hands the ranges (and the IMU, if config.ekf.use_imu) to that wearable's EKF,
+    1. works out how much time passed from the superframe numbers (and drops
+       a repeat of the same superframe),
+    2. turns each raw anchor entry into a floor distance (twr.py),
+    3. hands the ranges (and the IMU, if config.ekf.use_imu) to that wearable's
+       EKF as ONE step: predict, then one joint correction,
     4. returns the PositionEstimate for the GUI.
+
+Cost: well under 1 ms per report, so 23 wearables fit easily in one 100 ms
+superframe (tests/test_tracking_realtime.py checks the budget).
 
 A new filter is created automatically the first time a wearable is seen;
 filters are never removed (a wearable that goes quiet restarts from a fresh
@@ -35,17 +40,21 @@ from tractor.types import AnchorCoordinates, PositionEstimate, TrackerReport
 
 
 # One naming rule for wearables, shared with sources.py (see constants.wearable_name).
+# (This alias isn't used anywhere in the repo.)
 wearable_node_name = wearable_name
 
 
 def imu_from_report(record: TrackerReport) -> list[float]:
     """[ax, ay, gyro_z] in the body frame, as the EKF expects (m/s^2, m/s^2, rad/s).
 
-    HARDWARE CHECK: confirm which sensor axes are "forward" (x) and "left" (y)
-    on the belt, and the units the firmware sends. If accel is in g multiply
-    by 9.80665; if gyro is in deg/s multiply by pi/180.
+    TrackerReport.imu is already in SI units (UsbSource converts) and in
+    packet order, which is passed straight through for now.
+    HARDWARE CHECK: once the board is built, map the board axes here: which
+    is "forward" (x) and "left" (y) on the belt, and the gyro sign (CCW from
+    above must be positive). A mirrored mapping wrecks tracking
+    (tests/test_tracking_realtime.py, test_mirrored_axes_break_tracking).
     """
-    return [record.accel[0], record.accel[1], record.gyro[2]]
+    return list(record.imu)
 
 
 class Tracker:
@@ -70,6 +79,13 @@ class Tracker:
             layout: Anchor positions from calibration (or tape-measured).
             config: App configuration (defaults if None).
         """
+        # TODO(frame): the layout is fixed for the Tracker's lifetime and every
+        # EKF keeps its own reference to it. When the show is re-set-up and
+        # re-calibrated, anchor positions change while the show frame stays
+        # the same, so either build a new Tracker or add a set_layout() that
+        # swaps the layout in every filter AND restarts each track (old states
+        # were fitted against the old anchor positions). PositionEstimate x, y
+        # are then in the show frame, so they stay comparable across setups.
         self.layout = layout
         self.config = config or TractorConfig()
         self.filters: dict[str, EKF] = {}
@@ -104,10 +120,15 @@ class Tracker:
         return frames * self.config.ekf.superframe_period_s
 
     def _new_filter(self) -> EKF:
+        """An un-started EKF with the starting covariance from config.
+
+        The state is filled in by EKF.start (trilateration) on the first
+        report with 3+ anchors. Heading gets a pi^2 variance (unknown); accel
+        and yaw rate get 1.0 (placeholder).
+        """
         e = self.config.ekf
         sigma0 = np.diag([e.init_pos_sigma_m**2, e.init_pos_sigma_m**2, np.pi**2,
                           e.init_vel_sigma_mps**2, e.init_vel_sigma_mps**2, 1.0, 1.0, 1.0])
-        # position comes from start() (trilateration)
         return EKF(np.zeros(8), sigma0, self.layout, e)
 
     def process(self, record: TrackerReport) -> PositionEstimate | None:
@@ -115,7 +136,8 @@ class Tracker:
 
         Returns:
             The new estimate, or None if the record was a duplicate or the
-            track can't start yet (too few anchors heard).
+            track can't start yet (too few anchors heard). The first report
+            that starts a track returns its trilateration fix.
         """
         name = record.wearableName
         filt = self.filters.get(name)
@@ -130,7 +152,7 @@ class Tracker:
         imu = imu_from_report(record) if self.config.ekf.use_imu else None
 
         restarts_before = filt.restarts
-        filt.process(imu, dt, ranges)  # type: ignore[arg-type]  # dt is None only before start
+        filt.process(dt, ranges, imu)  # type: ignore[arg-type]  # dt is None only before start
         if not filt.started:
             return None
         used = tuple(a for a in ranges if a not in filt.rejected)

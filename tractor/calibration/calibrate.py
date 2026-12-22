@@ -1,5 +1,5 @@
 # Author: Delia Jasper
-# Updated: 2026-12-01
+# Updated: 2026-12-21
 
 """Anchor self-calibration: the whole pipeline in one file.
 
@@ -28,6 +28,40 @@ Frame (step 4): distances can't say where the layout sits, which way it faces
 or whether it's mirrored, so by convention MA is (0, 0), A1 is on +x, and the
 mirror image is chosen so MA -> A1 -> A2 -> A3 runs per ``winding``.
 
+TODO(frame): FRAME PLAN - one universal coordinate system per show.
+    Goal: a show is set up and struck many times, with A1-A3 in any
+    formation each time, and every calibration must land in the SAME show
+    frame so tracking data and saved positions stay valid across setups.
+    Today the frame is "wherever MA and A1 happen to be" plus a winding
+    promise, which (a) picks the mirror at random when the walk
+    MA -> A1 -> A2 -> A3 crosses itself (e.g. MA and A1 on diagonal corners:
+    signed area is ~0, noise decides; 91/200 noisy runs flipped in a test),
+    and (b) has no notion of a show at all.
+    Proposed show frame:
+      * Origin: MA, placed on the show's fixed origin mark (spike tape) at
+        every setup. The stage rectangle is x in [0, W], y in [0, D] with MA
+        at a corner; W, D stored per show.
+      * Rotation: A1 is always placed somewhere along the +x stage edge (the
+        same physical edge, same side of MA, every setup; any distance along
+        it). Then MA -> A1 IS the show's +x axis, which align() already does.
+      * Mirror: every anchor is inside the rectangle, so A2 and A3 must have
+        y >= 0. Choose the mirror so that holds; this works for any
+        formation and replaces ``winding`` entirely.
+      * Why A1 must be constrained: anchor-to-anchor distances carry no
+        information about how the formation sits on the stage. MA pins the
+        translation, A1 pins the rotation, "inside the rectangle" pins the
+        mirror. If A1 can't be constrained, each setup needs an extra
+        reference (e.g. a wearable ranged while standing on a known mark off
+        the MA line) to solve rotation + mirror, which is a bigger change.
+      * Assumes all anchor antennas are at the same height (confirmed), so no
+        height correction is needed in the survey.
+    Places to change are tagged TODO(frame) (grep for it): align,
+    solve_layout, calibrate, calibrate_from_source, save_layout, load_layout
+    here; CalibrationConfig.winding in config.py and config.toml;
+    AnchorCoordinates / CalibrationResult in types.py; ANCHOR_IDS in
+    constants.py; startup.py; Tracker in tracking/tracker.py; ekf.py docs;
+    the tests that use align(); README.
+
 Counting unknowns: 4 anchors x 2 coords = 8, minus 3 fixed by the convention
 = 5 unknowns against 6 measured distances. That one spare measurement is what
 lets ``validate`` detect a bad pair at all.
@@ -45,6 +79,9 @@ HARDWARE CHECKS:
     the tick unit or the clock correction (see twr.py).
   * If the layout comes out mirrored (stage left/right swapped), change
     ``winding`` in config.toml, not the code.
+    TODO(frame): this check goes away with the FRAME PLAN above (mirror
+    chosen by "A2/A3 inside the rectangle", no winding). Replace it with:
+    stand a wearable on a marked spot and confirm its show coordinates.
 """
 
 from __future__ import annotations
@@ -68,11 +105,12 @@ from tractor.types import (AnchorCalCleaned, AnchorCoordinates, AnchorMessage, C
                            CalMessage, CalReport, Survey, SurveySummary)
 
 DirectedDistances = dict[tuple[str, str], list[float]]
-"""Raw range samples grouped by anchor-tag pair.
+"""Survey distances grouped by direction (anchor -> anchor).
 
-Key: (initiator_id, responder_id). Value: every distance in meters 
-measured for that pair, in the order it was received, with no filtering 
-or averaging.
+Key: (initiator_id, responder_id), so ("MA", "A1") and ("A1", "MA") are kept
+apart. Value: every distance in meters measured in that direction, in the
+order it was received, with antenna delays subtracted but no filtering or
+averaging.
 
 Example:
     {("MA", "A1"): [2.01, 2.00, 2.03],
@@ -81,9 +119,11 @@ Example:
 
 # MAD -> standard deviation for normally distributed noise.
 _MAD_TO_SIGMA = 1.4826
-''' Conversion factor from Median Absolute Deviation to standard deviation for Gaussian noise. 
-MAD measured the how spread out numbers are around the median, more robust to outliers.
-'''
+"""Conversion factor from Median Absolute Deviation to standard deviation for Gaussian noise.
+
+MAD measures how spread out numbers are around the median; unlike the
+standard deviation, a few wild outliers barely change it.
+"""
 
 # ---------------------------------------------------------------------------
 # Step 0: raw survey -> meters
@@ -113,20 +153,22 @@ def survey_distances(
             continue
         # convert the message to a distance in meters, subtracting the hardware delay
         d = message_distance_m(msg, delays.get(init, 0.0) + delays.get(reply, 0.0))
-        # skip if the distance is none, infinity, or NaN
-        # TODO: make it throw a missed achor error if not done already
+        # skip if the distance is None, infinity, or NaN. (Missed replies are
+        # already left out by survey_exchanges; a missed exchange shows up as
+        # fewer samples, which estimate_pairs warns about.)
         if d is None or not math.isfinite(d):
             continue
         # append distance to out dictionary for the anchor pair
         out[(init, reply)].append(d)
     return dict(out)
 
-# debug help: print(survey_summary(survey_distances(survey, config.ranging, anchor_ids)))
-# prints relevant survey info
 # TODO(test): untested - survey_summary is never called by any test
 def survey_summary(directed: DirectedDistances) -> str:
-    """Prints relevant survey info.
-    One line per direction: n, mean, std, min, max (for the hardware check).
+    """Text table of a survey, one line per direction: n, mean, std, min, max.
+
+    For the hardware check. Returns the text; print it yourself::
+
+        print(survey_summary(survey_distances(survey, config.ranging)))
     """
     lines = []
     for (a, b), vals in sorted(directed.items()):
@@ -150,11 +192,12 @@ def rounds_by_anchor(
 
     Example::
 
-        {"A1": [{"round": 0, "seq": 0, "A2": 12.001, "A3": 19.21, "MA": 15.0},
-                {"round": 1, "seq": 1, "A2": 11.998, "A3": None,  "MA": 15.01}, ...],
+        {"A1": [{"round": 0, "seq": 40,      # seq steps by 2, from wherever it started "A2": 12.001, "A3": 19.21, "MA": 15.0},
+                {"round": 1, "seq": 42, "A2": 11.998, "A3": None,  "MA": 15.01}, ...],
          "A2": [...], ...}
 
-    A responder is None when its reply was missed. Antenna delays from
+    ``seq`` is the initiator's own sequence number (see CalMessage). A
+    responder is None when its reply was missed. Antenna delays from
     ``ranging`` are subtracted, as in ``survey_distances``. Initiators are
     listed in ``anchor_ids`` order, then any unknown ones.
     """
@@ -480,7 +523,20 @@ def align(X: np.ndarray, winding: str = "ccw") -> np.ndarray:
     Raises:
         ValueError: winding is not "ccw" or "cw".
     """
-    # TODO(test): untested - an invalid winding raising ValueError
+    # TODO(frame): the mirror choice below (sign of the MA->A1->A2->A3 signed
+    # area) only works when that walk is a simple, non-crossing polygon, i.e.
+    # MA and A1 are adjacent corners and A2/A3 are in walk order. For any other
+    # formation (MA/A1 diagonal, A2/A3 swapped) the area is near 0 or the
+    # wrong sign and the mirror is effectively random. Per the FRAME PLAN in
+    # the module docstring, replace ``winding`` with: flip y so A2 and A3 have
+    # y >= 0 (both inside the stage rectangle). Use whichever of A2/A3 is
+    # further from the x axis to decide; if they are on OPPOSITE sides by more
+    # than a tolerance, A1 wasn't placed on the stage edge (or the survey is
+    # bad), so raise / return a reason instead of guessing. The rotation part
+    # (MA to origin, A1 onto +x) is already correct and stays as is.
+    # TODO(test): untested - an invalid winding raising ValueError here. (Through
+    # load_config a bad winding is rejected earlier by validate_config, which
+    # tests/test_config.py does test.)
     if winding not in ("ccw", "cw"):
         raise ValueError(f"winding must be 'ccw' or 'cw', got {winding!r}")
     Y = np.asarray(X, dtype=float) - X[0]
@@ -548,6 +604,19 @@ def solve_layout(
         ]
     # TODO(test): untested - full calibration with winding = "cw" (only align() alone
     # is tested with "cw"; every calibrate() test uses the default "ccw")
+    # TODO(frame): both align() calls pass cfg.winding; switch them to the
+    # show-frame mirror rule (FRAME PLAN, module docstring). After the second
+    # align, add a show-frame check that returns reasons (layout=None or kept
+    # for inspection) when the formation breaks the show's assumptions:
+    #   * A2 or A3 has y < -tol (outside the stage rectangle / A1 not on the
+    #     +x edge),
+    #   * A1 has x < 0 can't happen after align, but any anchor with
+    #     x > W + tol or y > D + tol is outside the show's stage dimensions,
+    #   * A2 and A3 both within tol of the x axis (the flatness check below
+    #     catches four-in-a-line, but not "A2 sits on the MA-A1 line", which
+    #     makes the mirror choice unreliable).
+    # refine() itself needs no change: it already pins MA at (0, 0) and A1 at
+    # y = 0, which is exactly the show frame's gauge.
     X = align(X, cfg.winding)
     X = refine(X, pairs, anchor_ids, cfg.outlier_sigma_floor_m)
     X = align(X, cfg.winding)
@@ -593,7 +662,18 @@ def calibrate(
     config: TractorConfig | None = None,
     anchor_ids: tuple[str, ...] = ANCHOR_IDS,
 ) -> CalibrationResult:
-    """Run the full anchor calibration on one whole survey."""
+    """Run the full anchor calibration on one whole survey (steps 0-5 above).
+
+    Never raises for bad data: a failed calibration comes back with
+    ``finished=False`` and ``reasons``. ``coords`` is kept when only
+    validation failed, so the bad layout can be inspected.
+    """
+    # TODO(frame): calibrate() needs to know which show it is calibrating for
+    # (at least the stage W x D used by the show-frame check in solve_layout),
+    # e.g. a ``show`` argument or a ShowConfig next to TractorConfig. Frame
+    # failures (anchor outside the rectangle, A2/A3 on opposite sides) should
+    # come back as ``reasons`` like every other failure, with a message that
+    # tells the crew what to move ("A1 must be on the +x stage edge").
     config = config or TractorConfig()
     cfg = config.calibration
 
@@ -630,7 +710,7 @@ def calibrate_from_source(
     """Collect one survey from a DataSource, store it, calibrate, store the layout.
 
     Args:
-        source: Where the survey comes from (USB, replay, ...).
+        source: Where the survey comes from (a DataSource, e.g. UsbSource).
         config: App config, or None for defaults.
         survey_path: If given, the raw + converted survey is written here
             (JSON, see ``save_survey``), whether or not calibration succeeds,
@@ -642,6 +722,13 @@ def calibrate_from_source(
         RuntimeError: The survey was stopped before it finished (``run_survey``
             returned None), so there is nothing to calibrate.
     """
+    # TODO(frame): ``layout_path`` is one file that each calibration
+    # overwrites. Under the show model, a calibration is one SETUP of a show:
+    # store it in that show's folder (e.g. shows/<show>/setups/<timestamp>.toml
+    # plus the survey JSON), keep earlier setups for comparison, and mark the
+    # newest successful one as the show's active layout. The show's frame
+    # definition (origin mark, +x edge, W x D) lives with the show, never in a
+    # setup file, so a bad setup can't change the show frame.
     config = config or TractorConfig()
     survey = source.run_survey()
     if survey is None:
@@ -674,6 +761,11 @@ def save_layout(layout: AnchorCoordinates, path: str | Path) -> None:
     Same format as the hand-written ``anchors_measured.toml``, so either
     can be fed to ``load_layout``. Overwrites ``path``.
     """
+    # TODO(frame): the file records positions only. For the show model, also
+    # write which show and setup it belongs to (show name/id, UTC time, rms
+    # residual) so a layout from one show can't be loaded into another, and
+    # update the header comment to describe the show frame (MA on the origin
+    # mark, A1 on the +x edge, all anchors inside the stage rectangle).
     lines = ["# Anchor positions in meters (MA at origin, A1 on +x).", "[anchors]"]
     for anchor_id, (x, y) in layout.relativePositions.items():
         lines.append(f"{anchor_id} = [{float(x)!r}, {float(y)!r}]")
@@ -693,9 +785,9 @@ def load_layout(path: str | Path, anchor_ids: tuple[str, ...] = ANCHOR_IDS) -> A
             that isn't two numbers, or the frame convention broken (MA must be
             at (0, 0) and A1 must have y = 0).
     """
-    # TODO(test): untested - none of the error checks below (missing [anchors] table,
-    # missing/unknown anchors, a position that isn't [x, y], MA not at the origin,
-    # A1 off the x axis). Only the successful save -> load round trip is tested.
+    # Tested in tests/test_config.py (test_bad_layout_rejected): missing / unknown
+    # anchors, a position that isn't [x, y], MA not at the origin, A1 off the x axis.
+    # TODO(test): untested - a file with no [anchors] table at all.
     with open(path, "rb") as f:
         data = tomllib.load(f)
     table = data.get("anchors")
@@ -715,6 +807,12 @@ def load_layout(path: str | Path, anchor_ids: tuple[str, ...] = ANCHOR_IDS) -> A
             raise ValueError(f"{path}: {anchor_id} must be [x, y] in meters, got {v!r}")
         positions[anchor_id] = (float(v[0]), float(v[1]))
 
+    # TODO(frame): these checks enforce the origin and the x axis but not the
+    # mirror: a file (especially a hand-measured one) with A2/A3 at y < 0
+    # loads silently, in a frame mirrored relative to every calibrated setup.
+    # Add the same show-frame checks as solve_layout (all y >= -tol, inside
+    # the show's W x D), and check the show id written by save_layout matches
+    # the show being loaded.
     origin, x_axis = anchor_ids[0], anchor_ids[1]
     if math.hypot(*positions[origin]) > _FRAME_TOL_M:
         raise ValueError(f"{path}: {origin} must be at [0.0, 0.0], got {list(positions[origin])}")

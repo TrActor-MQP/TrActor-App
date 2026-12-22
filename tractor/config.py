@@ -1,17 +1,18 @@
 # Author: Delia Jasper
-# Updated: 2026-11-03
-
-# IDK IF ANY OF THIS WILL BE USED
+# Updated: 2026-12-20
 
 """All tunable numbers for the TrActor desktop app, in one place.
 
 Each section is a dataclass with documented defaults, so the app works with no
 config file at all. To override values, put them in a TOML file with the same
 section and field names (see ``config.toml`` in the repo root) and load it with
-``load_config(path)``.
+``load_config(path)``. Unknown sections or keys and wrong types are rejected
+(a typo'd setting would otherwise be silently ignored), and
+``validate_config`` rejects values that make no sense (e.g. a negative noise).
 
 Anchor *positions* are not here: they are measured at every startup by the
-anchor calibration and saved separately (``anchors.toml``, see
+anchor calibration and saved separately (``anchors.toml`` via ``save_layout``,
+or tape-measured by hand like ``anchors_measured.toml``; see
 ``calibration/calibrate.py``).
 
 Sections and which code reads them:
@@ -19,16 +20,18 @@ Sections and which code reads them:
     [calibration]  CalibrationConfig  -> calibration/calibrate.py
     [ekf]          EKFConfig          -> tracking/ekf.py, tracking/tracker.py
 
-The values most likely to need changing for the REAL setup (marked
-``HARDWARE CHECK`` below): ``antenna_delay_m``, ``height_offset_m``,
-``winding``, ``range_sigma_m`` and ``superframe_period_s``. The rest were
-tuned on the simulator and are a reasonable starting point.
+No value here has been tuned on real hardware yet. The ones most likely to
+need changing for the REAL setup are marked ``HARDWARE CHECK`` below:
+``antenna_delay_m``, ``height_offset_m``, ``winding``, ``range_sigma_m``,
+``superframe_period_s``, and the EKF noise / bias placeholders (``q_diag``,
+``imu_*``). The rest are reasonable starting points checked only against the
+recorded USB fixture and the simulated tests.
 
 Example usage::
 
     config = load_config("config.toml")
     result = calibrate(survey, config)
-    tracker = Tracker(result.layout, config)
+    tracker = Tracker(result.coords, config)
 """
 
 from __future__ import annotations
@@ -37,8 +40,6 @@ import tomllib
 from dataclasses import dataclass, field, fields, is_dataclass
 from pathlib import Path
 from typing import Any, Optional
-
-
 
 
 @dataclass
@@ -55,7 +56,8 @@ class RangingConfig:
     #
     # Wearables are keyed "W<short address>" (e.g. "W1"); see
     # constants.wearable_name for why "W1" means join order, not a specific board.
-    #
+    # HARDWARE CHECK: measure each board on the bench (hw_test.py static prints
+    # the per-anchor bias).
     antenna_delay_m: dict[str, float] = field(default_factory=dict)
 
     # Height difference between the anchors' antennas and the wearable on the
@@ -64,10 +66,10 @@ class RangingConfig:
     # floor distance. 0.0 = same height (current plan). Example: 1.0 m of
     # height difference at 3 m range adds ~16 cm, so set this if stands are tall.
     #
-    # Only used in TRACKING (wearable <-> anchor). The calibration survey is
-    # anchor <-> anchor and assumes all anchors are at the SAME height.
-    # One number for all anchors: all anchor antennas are assumed to be at
-    # the same height as each other.
+    # Only used in TRACKING (wearable <-> anchor, twr.to_floor_distance). The
+    # calibration survey is anchor <-> anchor and assumes all anchor antennas
+    # are at the SAME height as each other, so one number covers every anchor.
+    # HARDWARE CHECK: measure on the real stands and belt.
     height_offset_m: float = 0.0
 
 
@@ -77,8 +79,10 @@ class CalibrationConfig: # NEEDS TO BE TUNED WITH TESTING
 
     # Minimum samples that must survive outlier removal in EACH direction of a
     # pair. TRA-CB-05 plans N = 20 exchanges per initiator, i.e. 20 per
-    # direction, so 10 allows half of them to be lost.
-    # HARDWARE CHECK: if the firmware's survey uses a different N, scale this.
+    # direction (the fixture and UsbSource.DEFAULT_SURVEY_N agree), so 10
+    # allows half of them to be lost.
+    # HARDWARE CHECK: if the firmware's survey uses a different N (SURVEY DONE
+    # reports it, see SurveySummary.nPerInitiator), scale this.
     min_samples_per_direction: int = 10
 
     # Outlier cut: drop samples more than this many robust standard deviations
@@ -106,7 +110,8 @@ class CalibrationConfig: # NEEDS TO BE TUNED WITH TESTING
 
     # Validation thresholds on how well the solved layout reproduces the six
     # measured distances. 5 cm RMS is half the 10 cm tracking target (SR 1.8.3).
-    # Starting values; tune them with scripts/run_sim_calibration.py.
+    # Starting values; tune them on the first real surveys (compare
+    # CalibrationResult.residuals with tape-measured anchor distances).
     max_rms_residual_m: float = 0.05
     max_pair_residual_m: float = 0.10
 
@@ -121,30 +126,47 @@ class CalibrationConfig: # NEEDS TO BE TUNED WITH TESTING
     # wrong, calibration still passes, but the whole layout comes out
     # mirrored (stage left and stage right swapped) and nothing will warn you.
     # Check once with someone standing near a known anchor.
+    #
+    # TODO(frame): remove ``winding``. It only resolves the mirror when the
+    # crew places the anchors in walk order with MA and A1 on adjacent
+    # corners; for any other formation calibration's mirror is random (see
+    # FRAME PLAN in calibration/calibrate.py). Replace it with show-frame
+    # settings, per SHOW rather than in the app-wide config.toml (a new
+    # ShowConfig, or a show file), e.g.:
+    #     stage_width_m  (W, along +x, MA -> A1 edge)
+    #     stage_depth_m  (D, along +y)
+    #     frame_tolerance_m  (how far outside the rectangle an anchor may
+    #                         solve before calibration fails; a few cm)
+    # Also drop the winding line from validate_config and tests/test_config.py.
     winding: str = "ccw"
 
 
 @dataclass
 class EKFConfig: # NEEDS TO BE TUNED WITH TESTING
-    """Settings for the extended Kalman filter (tracking/ekf.py).
+    """Settings for the extended Kalman filter (tracking/ekf.py, tracking/tracker.py).
+
+    The noise values (range_sigma_m, q_diag, imu_*) are the filter's sensor
+    noise R and process noise Q. tests/test_ekf_math.py checks the filter is
+    statistically consistent when they match the real noise, so measuring them
+    on hardware matters more than guessing them well.
     """
 
     # Standard deviation of each range measurement, in meters.
-    # Deliberately a bit pessimistic: the simulator uses 3 cm noise.
+    # Range part of the sensor noise R (variance range_sigma_m^2 per anchor).
+    # Deliberately a bit pessimistic: the recorded USB fixture and the
+    # simulated tests use 3 cm noise.
     # HARDWARE CHECK: once real boards range, measure the standard deviation
     # of ~200 ranges at a fixed distance with clear line of sight. Setting
     # this near that value (rounded up) helps a new track settle faster.
     range_sigma_m: float = 0.10
 
-    # Random-acceleration strength of the constant-velocity motion model, in
-    # m/s^2. Roughly "how hard can an actor speed up or turn". Walking actors
-    # rarely exceed ~1-2 m/s^2.
-    accel_sigma_mps2: float = 1.5
-
-    # Uncertainty given to a brand-new track's position and velocity.
+    # Uncertainty given to a brand-new track's position and velocity (the
+    # starting covariance, built in Tracker._new_filter).
     # A new track starts at a direct position fix with zero velocity; these
     # say "the fix could be ~0.5 m off and the actor could be moving at
     # ~1 m/s", so the first few updates are allowed to move it a lot.
+    # (Heading starts at 0 with a pi^2 variance; accel and yaw rate at 0 with
+    # variance 1.0. Those aren't configurable.)
     init_pos_sigma_m: float = 0.5
     init_vel_sigma_mps: float = 1.0
 
@@ -156,83 +178,69 @@ class EKFConfig: # NEEDS TO BE TUNED WITH TESTING
     # model fights the measurements.
     superframe_period_s: float = 0.1
 
-    # A new track needs at least this many anchors in one frame to get a
-    # position fix (3 is the minimum for a unique 2D fix).
+    # A new track (or a restart) needs at least this many anchors in one frame
+    # to get a position fix by trilateration (3 is the minimum for a unique 2D
+    # fix; lower values are treated as 3).
     min_anchors_to_start: int = 3
 
-    # If no update arrives for this long, the old state is stale: restart the
+    # If a wearable's reports are further apart than this (measured in
+    # superframes, not PC time), the old state is stale: restart the
     # track from a fresh fix instead of predicting across the gap.
     # (Example: a wearable's battery connector blips and it misses 15
     # superframes; predicting 1.5 s ahead at the old velocity would put the
     # actor somewhere silly, so it restarts instead.)
     max_gap_s: float = 1.0
 
-    # Restart the track if the NIS (surprise score) stays above
-    # reset_nis_ratio x (number of anchors) for this many frames in a row.
-    # Healthy NIS is about 1 per anchor, so 25x is "every reading is ~5 sigma
-    # off", for a full second (10 frames). It's a last-resort recovery for a
-    # filter that got stuck on a wrong position, not part of normal tracking.
+    # Lost-track recovery: if fewer than 2 of a frame's ranges pass the NLOS
+    # check (nlos_threshold_m) for this many frames in a row (10 = 1 s at
+    # 10 Hz), the filter is stuck on a wrong position; restart the track from
+    # a fresh fix, keeping the heading. A last resort, not normal tracking.
     reset_after_bad_frames: int = 10
-    reset_nis_ratio: float = 25.0
 
-    # NLOS check when a track starts (or restarts) with 4+ anchors heard.
-    # Each anchor is left out in turn and a position is solved from the rest.
-    # If the left-out anchor reads longer than that position predicts by more
-    # than this (m), it's treated as blocked: the track starts from the fix
-    # without it and that anchor starts out distrusted. Measured over 3000
-    # random positions with 3 cm noise: at 0.12 m a clean anchor is wrongly
-    # dropped on 0.6 % of starts (harmless: it rejoins after the warm-up), and
-    # a 0.2 m blockage is caught 80 % of the time (0.15 m: 0 % and 73 %).
-    # Blockages under ~0.1 m mostly go unnoticed. Without this check, a track
-    # that started while A2 was blocked locked onto a position ~0.3-1 m wrong
-    # (tests/test_tracking_nlos.py).
-    start_nlos_threshold_m: float = 0.12
-
-    # The NLOS check only drops an anchor when it's a clear winner: the
-    # runner-up left-out subset must disagree this many times more (+1 cm)
-    # than the best. Near the middle of a 4-corner layout two answers can
-    # fit almost equally well, and guessing there was wrong too often.
-    # Measured over 2000 random positions (3 cm noise), with ratio 2.0:
-    #   blockage   right anchor dropped   wrong anchor dropped   nothing dropped
-    #   0.2 m      49 %                   2.5 %                  49 %
-    #   0.3 m      67 %                   2.0 %                  31 %
-    #   0.6 m      87 %                   0.9 %                  12 %
-    #   none       -                      0.2 %                  99.8 %
-    start_nlos_ambiguity_ratio: float = 2.0
-
-    # Warm-up after a (re)start, in frames (10 = 1 s at 10 Hz). Right after a
-    # start the position uncertainty is still large. During warm-up the
-    # anchor dropped by the NLOS check stays out.
-    start_warmup_frames: int = 10
-
-    # Feed the IMU (accel x/y, gyro z) into the filter. Keep OFF until the IMU
-    # biases (imu_bias_*) and noise (imu_*_sigma) below are measured on hardware: in
-    # simulation, uncalibrated IMU data made tracking 3-8x worse than UWB-only
-    # (UWB-only held ~3 cm). Turn on with `use_imu = true` in config.toml.
+    # Feed the IMU (TrackerReport.imu: accel x/y, gyro z) into the filter.
+    # Turn on with `use_imu = true` in config.toml. Keep OFF until, on hardware:
+    #   1. the board axes are mapped (tracker.imu_from_report): forward, left, and
+    #      the gyro sign. A rotated frame is absorbed into the heading, but a
+    #      mirrored one (e.g. flipped gyro sign) breaks tracking by metres;
+    #   2. imu_bias_* and imu_*_sigma below are measured (hw_test.py imu-still);
+    #   3. tracks start with a real heading. They currently start at theta = 0,
+    #      and with a wrong starting heading the IMU makes tracking worse than
+    #      UWB-only (tests/test_tracking_realtime.py, the xfail test).
+    # With all three right, tests show the IMU halving the error (~3.5 -> ~1.8 cm)
+    # and holding the track when only one anchor is heard.
     use_imu: bool = False
 
-    # --- Filter noise / bias (moved here from ekf.py placeholders) ----------
+    # --- Filter noise / bias: PLACEHOLDERS until measured on hardware ------
     # Process noise Q diagonal, one variance per state
-    # [x, y, theta, vx, vy, ax, ay, w], per ONE superframe_period_s.
+    # [x, y, theta, vx, vy, ax, ay, w], per ONE superframe_period_s: how much
+    # each state can change unpredictably per superframe. The big ax / ay / w
+    # entries let the actor speed up and turn; tiny x / y / theta entries say
+    # position and heading only change through velocity and yaw rate.
     # ekf.predict() scales it by dt / superframe_period_s, so dropped
-    # superframes add the right amount. PLACEHOLDER: tune with hardware logs.
+    # superframes add the right amount. Tune with hardware logs.
     q_diag: list[float] = field(
         default_factory=lambda: [1e-6, 1e-6, 1e-6, 1e-4, 1e-4, 1e-2, 1e-2, 1e-3]
     )
 
-    # IMU measurement noise (standard deviations) -> R_imu diagonal.
+    # IMU measurement noise (standard deviations) -> R_imu diagonal, the IMU
+    # part of the sensor noise R. Only used when use_imu is on.
     # HARDWARE CHECK: measure with `scripts/hw_test.py imu-still`.
     imu_accel_sigma_mps2: float = 0.05
     imu_gyro_sigma_rps: float = 0.005
 
-    # Constant IMU biases, added to the predicted IMU reading (h_imu).
+    # Constant IMU biases, added to the predicted IMU reading (h_imu), so a
+    # reading of (true value + bias) is treated as the true value.
     # HARDWARE CHECK: mean of `hw_test.py imu-still` with the wearable flat.
     imu_bias_ax_mps2: float = 0.0
     imu_bias_ay_mps2: float = 0.0
     imu_bias_w_rps: float = 0.0
 
     # A range further than this (m) from what the filter expects is treated
-    # as blocked (NLOS) and skipped for that frame.
+    # as blocked (NLOS: the signal took a longer, reflected path) and skipped
+    # for that frame. Smaller biases get through and pull the position a
+    # little (in the simulated tests, a 0.4 m bias on one anchor gives ~20 cm
+    # RMS position error while it lasts).
+    # Frames where fewer than 2 ranges pass count toward reset_after_bad_frames.
     nlos_threshold_m: float = 0.9
 
 
@@ -316,10 +324,12 @@ def validate_config(config: TractorConfig) -> None:
              for v in r.antenna_delay_m.values()),
          "ranging.antenna_delay_m values must be numbers (meters)")
 
+    # TODO(frame): goes away with ``winding``; validate the show-frame
+    # settings instead (stage_width_m, stage_depth_m > 0, tolerance >= 0).
     need(c.winding in ("ccw", "cw"), f"calibration.winding must be 'ccw' or 'cw', got {c.winding!r}")
     need(c.min_samples_per_direction >= 1, "calibration.min_samples_per_direction must be >= 1")
 
-    for name in ("range_sigma_m", "accel_sigma_mps2", "init_pos_sigma_m", "init_vel_sigma_mps",
+    for name in ("range_sigma_m", "init_pos_sigma_m", "init_vel_sigma_mps",
                  "superframe_period_s", "max_gap_s", "imu_accel_sigma_mps2",
                  "imu_gyro_sigma_rps", "nlos_threshold_m"):
         need(getattr(e, name) > 0, f"ekf.{name} must be > 0")

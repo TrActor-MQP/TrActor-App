@@ -62,12 +62,10 @@ def test_tracking_ranges_match_truth():
 def test_tracking_imu_is_converted_to_si():
     _, recs = records("tracking")
     f = range_fields("tracking")[0]
-    ax, ay, az = recs[0].accel
-    gx, gy, gz = recs[0].gyro
+    ax, ay, gz = recs[0].imu          # packet's Accel X, Accel Z, Gyro Y, in that order
     assert ax == pytest.approx(f["accel_x"] * GRAVITY_MPS2 / ACCEL_LSB_PER_G)
-    assert az == pytest.approx(f["accel_z"] * GRAVITY_MPS2 / ACCEL_LSB_PER_G)
-    assert gy == pytest.approx(math.radians(f["gyro_y"] / GYRO_LSB_PER_DPS))
-    assert math.isnan(ay) and math.isnan(gx) and math.isnan(gz)   # not sent by the firmware
+    assert ay == pytest.approx(f["accel_z"] * GRAVITY_MPS2 / ACCEL_LSB_PER_G)
+    assert gz == pytest.approx(math.radians(f["gyro_y"] / GYRO_LSB_PER_DPS))
     assert recs[0].mag == (f["mag_x_mG"], f["mag_y_mG"], f["mag_z_mG"])
 
 

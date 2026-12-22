@@ -13,10 +13,11 @@ min_samples_per_direction = 10
 max_rms_residual_m = 0.05
 max_pair_residual_m = 0.10
 winding = "ccw"   # MA -> A1 -> A2 -> A3 counter-clockwise seen from above
+# TODO(frame): winding is removed by the show-frame plan (see FRAME PLAN in
+# tractor/calibration/calibrate.py); stage size moves to per-show settings.
 
 [ekf]
 range_sigma_m = 0.10
-accel_sigma_mps2 = 1.5
 superframe_period_s = 0.1
 use_imu = false   # UWB-only until IMU biases / R_imu are measured
 # nlos_threshold_m = 0.9        # range this far (m) from expected -> skipped

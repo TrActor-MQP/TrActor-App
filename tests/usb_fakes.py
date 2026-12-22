@@ -42,11 +42,16 @@ class FakeSerial:
         self.written += b
         return len(b)
 
+    def open(self):
+        """UsbSource.openPort sets port / baudrate / timeout / dtr, then calls this."""
+        self.is_open = True
+
     def close(self):
         self.is_open = False
 
 
 def source_for(data: bytes) -> UsbSource:
+    """A UsbSource whose serial port plays back ``data`` (see FakeSerial)."""
     src = UsbSource("FAKE", 115200)
     src.ser = FakeSerial(data)
     return src

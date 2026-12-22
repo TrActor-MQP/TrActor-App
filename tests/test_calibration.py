@@ -95,6 +95,13 @@ def test_missed_reply_skipped():
     assert ("A1", "MA") in directed
 
 
+# TODO(frame): only a walk-order rectangle (MA/A1 adjacent) is tested, which
+# is the one case the winding rule handles. When the show-frame mirror rule
+# lands, replace the winding/signed_area asserts and add: every formation with
+# A1 on the +x edge (MA/A1 adjacent, A2/A3 swapped, A2 or A3 mid-stage) solves
+# to the same show coordinates over many noisy runs (today MA/A1 diagonal
+# flips ~half the time); A2/A3 on opposite sides of the x axis fails with a
+# reason; an anchor outside W x D fails; load_layout rejects y < 0.
 def test_mds_and_align_recover_rectangle():
     X_true = np.array([TRUE[a] for a in ANCHOR_IDS])
     D = np.linalg.norm(X_true[:, None] - X_true[None], axis=2)

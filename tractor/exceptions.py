@@ -16,7 +16,7 @@ report any failure the app knows about. Below it there are two families:
     │   ├── ProtocolError           a frame or payload is malformed         (also a ValueError)
     │   │   └── ProtocolVersionMismatch  firmware speaks another protocol version
     │   └── MasterAnchorError       the master anchor sent an ERROR frame
-    └── CalibrationError            the calibration process failed
+    └── CalibrationError            the calibration process failed (not raised yet, see below)
 
 Where it helps, an error keeps the details as attributes (port name, command
 type, timeout...) so callers can react without parsing the message. Each
@@ -24,6 +24,12 @@ message says what went wrong and, where there is one, what the user can do.
 
 Classes that also derive from TimeoutError / ValueError do so on purpose:
 code that already catches those built-ins keeps working.
+
+Calibration doesn't raise for a bad survey: ``calibrate`` returns a
+CalibrationResult with ``finished=False`` and the ``reasons``.
+``calibrate_from_source`` raises a plain RuntimeError when the survey is
+stopped; CalibrationError is reserved for that kind of failure but nothing
+raises it yet.
 """
 
 from __future__ import annotations
@@ -163,4 +169,7 @@ class MasterAnchorError(SourceError):
 # Calibration errors
 # ----------------------------------------------------------------------
 class CalibrationError(TractorError):
-    """Base class: the calibration process failed for a reason other than a normal stop."""
+    """Base class: the calibration process failed for a reason other than a normal stop.
+
+    Not raised anywhere yet (see the module docstring).
+    """
